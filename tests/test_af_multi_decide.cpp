@@ -402,10 +402,36 @@ static void test_exact() {
     std::printf("exact enumeration, 400 models x 2 lanes: total variation %.1e (dropping a draft by its value: %.3f and %.3f)\n", worst, bad_k0, bad_cut);
 }
 
+static void test_greedy_conf() {
+    // With F_GREEDY_CONF, greedy lanes consume P809 T=1 confidence stats rather than blind EMA defaults.
+    FusedMultiSpecCfg c{};
+    c.B = 2; c.r_cap = 8; c.rho = 0.08f;
+    c.cost_k2_ms = 2.0f; c.cost_k3_ms = 2.0f; c.cost_k4_ms = 2.5f;
+    c.q_k4_thresh = 0.45f; c.af_cost_k1_ms = 2.0f;
+    c.af_flags = afm::F_ACTIVE | afm::F_CONF_CAP | afm::F_GREEDY_CONF;
+    for (int b = 0; b < 2; ++b) {
+        c.k_max[b] = 4; c.k_min[b] = 1;
+        c.af_kind[b] = afm::KIND_MTP | afm::KIND_GREEDY;
+        c.sw_ema[b][0] = 0.75f; c.sw_ema[b][1] = 0.55f; c.sw_ema[b][2] = 0.40f; c.sw_ema[b][3] = 0.30f;
+    }
+    Stats hi[32] = {}, lo[32] = {};
+    for (int i = 0; i < 32; ++i) {
+        hi[i] = Stats{0.98f, 0.96f, 0.05f, -0.02f, 2};
+        lo[i] = Stats{0.05f, 0.01f, 3.80f, -3.00f, 100};
+    }
+    int32_t k_hi[8] = {}, k_lo[8] = {};
+    run_policy(c, hi, k_hi);
+    run_policy(c, lo, k_lo);
+    CHECK(k_hi[0] > k_lo[0], "F_GREEDY_CONF high-conf %d should exceed low-conf %d", k_hi[0], k_lo[0]);
+    CHECK(k_hi[0] >= 3 && k_lo[0] <= 2, "F_GREEDY_CONF expected separation got hi=%d lo=%d", k_hi[0], k_lo[0]);
+    std::printf("greedy P809 confidence: ok (hi K=%d, lo K=%d)\n", k_hi[0], k_lo[0]);
+}
+
 int main() {
     test_parity();
     test_invariants();
     test_exact();
+    test_greedy_conf();
     std::printf(fails ? "af multi decide: %d failures\n" : "af multi decide: ok\n", fails);
     return fails ? 1 : 0;
 }

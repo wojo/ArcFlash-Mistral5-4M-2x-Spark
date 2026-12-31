@@ -6,6 +6,7 @@
 #include "af_knobs.h"
 #include "af_rdma_guard.h"
 #include "af_rdma_order.h"
+#include "af_roce_wfe.h"
 
 #include <atomic>
 #include <cerrno>
@@ -611,6 +612,13 @@ struct RdmaMesh::Impl {
         auto last_active = std::chrono::steady_clock::now();
         uint32_t poll_ticks = 0;
         uint32_t idle_polls = 0;
+        const bool wfe_on = (af(AF_ROCE_WFE) != 0) && afwfe::hardware_wfxt_supported();
+        afwfe::ParkState wfe_state{};
+        wfe_state.max_slice_us = static_cast<uint32_t>(af(AF_ROCE_WFE_US));
+        if (af(AF_ROCE_WFE) != 0) {
+            std::printf("[af] Rank %d RDMA proxy 64-bit WFET %s (max_slice=%u us)\n",
+                        rank, wfe_on ? "enabled" : "unavailable (fallback active)", wfe_state.max_slice_us);
+        }
 
         while (!stop.load(std::memory_order_relaxed)) {
             int slot = static_cast<int>(next_seq % RDMA_SLOTS);
@@ -621,6 +629,43 @@ struct RdmaMesh::Impl {
                     for (int r = 0; r < num_rails; ++r) {
                         if (signaled_pending[r] > 0u) poll_cq(r);
                     }
+                }
+                if (wfe_on) {
+                    const auto now_tp = std::chrono::steady_clock::now();
+                    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        now_tp.time_since_epoch()).count();
+                    wfe_state.on_miss(next_seq, now_ns);
+                    bool any_sig = false;
+                    for (int r = 0; r < num_rails; ++r) {
+                        if (signaled_pending[r] > 0u) {
+                            poll_cq(r);
+                            if (signaled_pending[r] > 0u) any_sig = true;
+                        }
+                    }
+                    if (wfe_state.cq_due(now_ns)) {
+                        for (int r = 0; r < num_rails; ++r) {
+                            if (signaled_pending[r] > 0u) poll_cq(r);
+                        }
+                        wfe_state.mark_cq(now_ns);
+                    }
+                    if (guard_on && wfe_state.guard_due(now_ns)) {
+                        guard_tick(now_tp, next_seq);
+                        wfe_state.mark_guard(now_ns);
+                        // Re-check pending completions after guard action may have posted work.
+                        any_sig = false;
+                        for (int r = 0; r < num_rails; ++r) {
+                            if (signaled_pending[r] > 0u) any_sig = true;
+                        }
+                    }
+                    if (wfe_state.can_park(rs_sig_rem[0], rs_sig_rem[1], any_sig)) {
+                        const uint32_t slice_us = wfe_state.compute_slice_us(now_ns, guard_on);
+                        if (slice_us > 0u) {
+                            if (afwfe::park_once_64(&pf->seq, seen, slice_us)) {
+                                ++wfe_state.park_calls;
+                            }
+                        }
+                    }
+                    continue;
                 }
                 if ((++poll_ticks & 1023u) == 0u) {
                     for (int r = 0; r < num_rails; ++r) {
@@ -639,6 +684,7 @@ struct RdmaMesh::Impl {
                 continue;
             }
             idle_polls = 0u;
+            if (wfe_on) wfe_state.on_message(next_seq + 1ULL);
 
             uint32_t nbytes = __atomic_load_n(&pf->nbytes, __ATOMIC_RELAXED);
             uint32_t raw_op = __atomic_load_n(&pf->op, __ATOMIC_RELAXED);

@@ -11,6 +11,7 @@
 #   --derisk              use the Derisked FITQ2 checkpoint and model name (same as AF_DERISK=1)
 #   --download            download weights and build nc_pca256.bin via arcflash/download.sh before boot
 #   --weight-overlay PATH mount an optional safetensors overlay file or folder at /overlay (AF_WEIGHT_OVERLAY)
+#   --ablit PATH          mount an optional 3.2 MB rank-1 ablit sidecar file or folder at /ablit (AF_ABLIT_HOST_DIR)
 #   --neutral             every ArcFlash engine knob at its off value (same as AF_NEUTRAL=1)
 #   --verify-weights      also hash every weight file on both nodes (reads about 170 GiB per node)
 #   --no-smoke            skip the requests after the start
@@ -427,6 +428,40 @@ af_check_overlay() {
   fi
 }
 
+af_check_ablit() {
+  [[ -n "$AF_ABLIT_HOST_DIR" ]] || return 0
+  if [[ "$af_offline" == 1 ]]; then
+    af_check SKIP ablit "offline"
+    return 0
+  fi
+  local p0 p1 ab1
+  p0="$(af_call 0 af_overlay_probe "$AF_ABLIT_HOST_DIR")"
+  case "$p0" in
+    file) af_check PASS ablit "rank 0: file $AF_ABLIT_HOST_DIR" ;;
+    dir\ *) af_check PASS ablit "rank 0: folder $AF_ABLIT_HOST_DIR (${p0#dir } safetensors file(s))" ;;
+    missing) af_check FAIL ablit "rank 0: $AF_ABLIT_HOST_DIR does not exist" ;;
+    unreadable) af_check FAIL ablit "rank 0: $AF_ABLIT_HOST_DIR is not readable" ;;
+    empty_file) af_check FAIL ablit "rank 0: $AF_ABLIT_HOST_DIR is an empty file" ;;
+    empty_dir) af_check FAIL ablit "rank 0: $AF_ABLIT_HOST_DIR has no readable .safetensors files" ;;
+    *) af_check FAIL ablit "rank 0: $AF_ABLIT_HOST_DIR is not a regular file or folder" ;;
+  esac
+  [[ -n "$af_worker_home" ]] || return 0
+  ab1="$(af_worker_path "$AF_ABLIT_HOST_DIR")"
+  p1="$(af_call 1 af_overlay_probe "$ab1" 2>/dev/null || true)"
+  case "$p1" in
+    file) af_check PASS ablit "rank 1: file $ab1" ;;
+    dir\ *) af_check PASS ablit "rank 1: folder $ab1 (${p1#dir } safetensors file(s))" ;;
+    missing) af_check FAIL ablit "rank 1: $ab1 does not exist" ;;
+    unreadable) af_check FAIL ablit "rank 1: $ab1 is not readable" ;;
+    empty_file) af_check FAIL ablit "rank 1: $ab1 is an empty file" ;;
+    empty_dir) af_check FAIL ablit "rank 1: $ab1 has no readable .safetensors files" ;;
+    *) af_check FAIL ablit "rank 1: cannot check $ab1" ;;
+  esac
+  if [[ ( "$p0" == file && "$p1" == dir\ * ) || ( "$p0" == dir\ * && "$p1" == file ) ]]; then
+    af_check FAIL ablit "rank 0 ($p0) and rank 1 ($p1) ablit sidecar types differ"
+  fi
+}
+
 af_preflight() {
   af_sock="$AF_RUN_DIR/engine.sock"
   if [[ "$af_offline" != 1 ]] && ! af_worker_note="$(af_gate)"; then
@@ -437,6 +472,7 @@ af_preflight() {
   af_check_links
   af_check_weights
   af_check_overlay
+  af_check_ablit
   af_check_builds
   af_check_occupied
   af_check_python
@@ -814,6 +850,12 @@ af_cmd_start() {
         set+=("AF_WEIGHT_OVERLAY=$1")
         ;;
       --weight-overlay=*) set+=("AF_WEIGHT_OVERLAY=${a#*=}") ;;
+      --ablit)
+        (( $# >= 2 )) || die "--ablit needs a path"
+        shift
+        set+=("AF_ABLIT_HOST_DIR=$1")
+        ;;
+      --ablit=*) set+=("AF_ABLIT_HOST_DIR=${a#*=}") ;;
       --neutral) set+=(AF_NEUTRAL=1) ;;
       --verify-weights) af_verify_weights=1 ;;
       --no-smoke) set+=(AF_SMOKE=off) ;;

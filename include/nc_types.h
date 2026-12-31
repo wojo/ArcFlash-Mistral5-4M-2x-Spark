@@ -464,11 +464,11 @@ struct SequenceState {
     void free_all();
 };
 
-// Round 6 + Round 13: Bit-identical multi-rank GPU conditional stopping-time config for Fused MTP+Trunk+Verify Super-Graph!
+// Round 6 + Round 13 + v1.3: Bit-identical multi-rank GPU conditional stopping-time config for Fused MTP+Trunk+Verify Super-Graph!
 struct FusedSpecCondCfg {
-    float   sw_ema[5];      // session Rao-Blackwellized survival EMAs (0..4)
-    int32_t k_min;          // minimum draft depth (1..5)
-    int32_t k_max;          // maximum draft depth (1..5 on FITQ2 TP=2, 1..4 on TP=4)
+    float   sw_ema[6];      // session Rao-Blackwellized survival EMAs (0..5)
+    int32_t k_min;          // minimum draft depth (1..6)
+    int32_t k_max;          // maximum draft depth (1..6 on FITQ2 TP=2 with AF_MTP_ADAPT_K6, 1..5 default, 1..4 on TP=4)
     float   rho;            // opportunity cost (tok/ms)
     float   cost_k2_ms;     // marginal latency K=1 -> K=2
     float   cost_k3_ms;     // marginal latency K=2 -> K=3
@@ -476,7 +476,10 @@ struct FusedSpecCondCfg {
     float   q_k4_thresh;    // min q & p_max across d=0..2 to trigger K=4
     float   cost_k5_ms;     // Round 13 FITQ2 TP=2: marginal latency K=4 -> K=5 (R=6 stays NM=1 + W2 SPLIT_K=2!)
     float   q_k5_thresh;    // Round 13 FITQ2 TP=2: min q across d=0..3 to trigger K=5
+    float   cost_k6_ms;     // v1.3 AF_MTP_ADAPT_K6: marginal latency K=5 -> K=6
+    float   q_k6_thresh;    // v1.3 AF_MTP_ADAPT_K6: min q across d=0..4 to trigger K=6
     int32_t is_master;      // 1 on rank 0, 0 on workers
+    int32_t is_greedy;      // 1 when B=1 lane runs greedy T=0 with P809 T=1 argmax confidence
 };
 
 // Round 7 Bet C + Round 18 D4: Multi-lane (B=2..8) zero-sync 4-rank CUDA 13 conditional super-graph config & device state!

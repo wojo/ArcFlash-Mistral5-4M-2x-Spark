@@ -63,6 +63,17 @@
   "no-img-window": {"env": {"AF_IMG_EMBED_WINDOW": 0}, "touches": ["memory"], "suites": ["prefill 32768x1 131072x1", "decode c1x1 c8x1"]},
   "no-debt": {"env": {"AF_MEM_DEBT": 0}, "touches": ["*", "memory"], "suites": ["prefill 32768x1 131072x1", "decode c1x1 c8x1"]},
   "no-order-u8": {"env": {"AF_SHADOW_ORDER": "bf16,u8,optc"}, "touches": ["*", "memory"], "suites": ["prefill 32768x1 131072x1", "decode c1x1 c8x1"]},
-  "no-symmetric": {"env": {"AF_SHADOW_SYMMETRIC": 0, "AF_SHADOW_RECHECK": 0}, "touches": ["*", "memory"], "suites": ["prefill 32768x1 131072x1", "decode c1x1 c8x1"]}
+  "no-symmetric": {"env": {"AF_SHADOW_SYMMETRIC": 0, "AF_SHADOW_RECHECK": 0}, "touches": ["*", "memory"], "suites": ["prefill 32768x1 131072x1", "decode c1x1 c8x1"]},
+  "no-dense-pdl": {"env": {"AF_DENSE_PDL": 0}, "touches": ["decode/*"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
+  "no-gdp-fuse": {"env": {"AF_GDP_DECODE_FUSE": 0, "AF_GDP_WO_PDL": 0}, "touches": ["decode/*"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
+  "no-gdp-wo-pdl": {"env": {"AF_GDP_WO_PDL": 0}, "touches": ["decode/*"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
+  "no-split-ar1-fused": {"env": {"AF_SPLIT_AR1_FUSED": 0}, "touches": ["decode/c4", "decode/c8"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
+  "no-kvs32h": {"env": {"AF_KVS_DECODE_32H": 0}, "touches": ["decode/*"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
+  "no-catchup-graph": {"env": {"AF_CATCHUP_GRAPH": 0}, "touches": ["decode/*"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
+  "no-kv-owner-writes": {"env": {"AF_KV_OWNER_WRITES": 0}, "touches": ["decode/*"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
+  "no-kv-mtp-writes": {"env": {"AF_KV_MTP_WRITES": 0}, "touches": ["decode/*"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
+  "no-kv-bulk-prefix": {"env": {"AF_KV_BULK_PREFIX": 0}, "touches": ["decode/*"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
+  "no-pf-quantum": {"env": {"AF_PF_QUANTUM_FRAC": 25}, "touches": ["mixed/*", "burst/*", "decode/* whole_tok_s"], "suites": ["mixed 65536x2", "burst", "decode c4x1"]},
+  "no-adm-credit": {"env": {"AF_ADM_CREDIT_PCT": 0}, "touches": ["mixed/*", "burst/*", "decode/* whole_tok_s"], "suites": ["mixed 65536x2", "burst", "decode c4x1"]}
  }
 }

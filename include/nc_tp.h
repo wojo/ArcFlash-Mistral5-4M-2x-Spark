@@ -83,7 +83,9 @@ public:
     bool init(int tp_world, int tp_rank, const std::string& master_addr, int master_port);
     void shutdown();
 
-    bool active() const { return tp_world_ > 1 && nccl_comm_ != nullptr; }
+    bool active() const { return tp_world_ > 1 && (nccl_comm_ != nullptr || (rdma_mesh_ && rdma_mesh_->active())); }
+    bool nccl_ready() const { return nccl_comm_ != nullptr; }
+    bool ensure_nccl();
     bool rdma_active() const { return active() && rdma_mesh_ && rdma_mesh_->active(); }
     const RdmaDevChannel& rdma_dev() const { return rdma_mesh_->dev(); }
     size_t rdma_max_bytes() const { return rdma_mesh_ ? rdma_mesh_->max_bytes() : 0; }

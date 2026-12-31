@@ -33,7 +33,8 @@ enum : int32_t {
     F_B8       = 8,   // AF_MULTI_B8_TP2: 5 to 8 lanes at TP=2
     F_CANON    = 16,  // AF_GRAPH_CANON: trunk graphs are shared between lane counts
     F_PREWARM  = 32,  // capture the graphs, launch nothing (AF_GRAPH_PREWARM)
-    F_EVEN2    = 64,  // AF_MULTI_EVEN2: rank 0 broadcasts the chosen depths and paid second-wave mask
+    F_EVEN2       = 64,  // AF_MULTI_EVEN2: rank 0 broadcasts the chosen depths and paid second-wave mask
+    F_GREEDY_CONF = 256, // AF_MTP_ADAPT_K6 (P809): greedy lanes populate DraftRowStats with T=1 argmax softmax confidence
 };
 
 // FusedMultiSpecCfg::af_kind
@@ -83,13 +84,17 @@ AF_HD Ema ema_of(const FusedMultiSpecCfg& c, int b) {
 AF_HD int  kind_of(const FusedMultiSpecCfg& c, int b)   { return c.af_kind[b] & KIND_MASK; }
 AF_HD bool greedy_of(const FusedMultiSpecCfg& c, int b) { return (c.af_kind[b] & KIND_GREEDY) != 0; }
 
-// Depth 0 test of rule 4. Greedy lanes have no draft statistics, their average decides alone.
+AF_HD bool use_stats_of(const FusedMultiSpecCfg& c, int b) {
+    return !greedy_of(c, b) || ((c.af_flags & F_GREEDY_CONF) != 0);
+}
+
+// Depth 0 test of rule 4. Greedy lanes use P809 T=1 confidence when F_GREEDY_CONF is set.
 template <class Stats>
 AF_HD bool wants_k0(const FusedMultiSpecCfg& c, const Stats* st, int b) {
     if ((c.af_flags & F_K0) == 0 || c.k_min[b] > 1) return false;
     const float e0 = min2(0.95f, max2(0.02f, c.sw_ema[b][0]));
     float m = 1.0f;
-    if (!greedy_of(c, b)) {
+    if (use_stats_of(c, b)) {
         const Stats& s0 = st[b * PROP + 0];
         m = conf_mult_pre(s0.entropy, s0.p_max, cap_of(c));
     }
@@ -124,7 +129,7 @@ AF_HD int decide_d1(const FusedMultiSpecCfg& c, const Stats* st, FusedMultiSpecS
         chosen_k[b] = 1;
         base_rows += 2;
         const Ema e = ema_of(c, b);
-        const float m = greedy_of(c, b) ? 1.0f : conf_mult(st[b * PROP + 0].top12_gap, st[b * PROP + 0].p_max, cap);
+        const float m = !use_stats_of(c, b) ? 1.0f : conf_mult(st[b * PROP + 0].top12_gap, st[b * PROP + 0].p_max, cap);
         const float w1 = min2(0.96f, max2(0.05f, e.e0 * m));
         const float w2 = min2(w1, w1 * (e.e1 / e.e0));
         const float w3 = min2(w2, w2 * (e.e2 / e.e1));
@@ -186,7 +191,7 @@ AF_HD int decide_d2(const FusedMultiSpecCfg& c, const Stats* st, FusedMultiSpecS
     for (int ai = 0; ai < s.m1; ++ai) {
         const int b = s.active_d1[ai];
         const Ema e = ema_of(c, b);
-        const float m  = greedy_of(c, b) ? 1.0f : conf_mult(st[b * PROP + 1].top12_gap, st[b * PROP + 1].p_max, cap);
+        const float m  = !use_stats_of(c, b) ? 1.0f : conf_mult(st[b * PROP + 1].top12_gap, st[b * PROP + 1].p_max, cap);
         const float w1 = s.w1_est[b];
         const float w2 = min2(w1, max2(0.02f, w1 * (e.e1 / e.e0) * m));
         const float w3 = min2(w2, w2 * (e.e2 / e.e1));
@@ -239,7 +244,7 @@ AF_HD int decide_d3(const FusedMultiSpecCfg& c, const Stats* st, FusedMultiSpecS
             if (c.k_max[b] < 4 || c.sw_ema[b][2] < 0.15f) continue;
             const Ema e = ema_of(c, b);
             float m = 1.0f, pm2 = 1.0f;
-            if (!greedy_of(c, b)) {
+            if (use_stats_of(c, b)) {
                 const Stats *s0 = st + b * PROP, *s1 = s0 + 1, *s2 = s0 + 2;
                 const float q0 = s0->top12_gap, q1 = s1->top12_gap, q2 = s2->top12_gap, thr = c.q_k4_thresh;
                 if ((q0 * q1 * q2 < thr * thr * thr) || q0 < 0.30f || q1 < 0.30f || q2 < 0.30f) continue;

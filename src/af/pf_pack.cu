@@ -117,6 +117,9 @@ void NemoChonkEngine::af_pack_smqa(const AfPack& plan, const SparseMqaLayerWeigh
                                    cfg.dsa_topk, main_stream_, kv.page_table[i], cfg.local_attn_heads(tp));
     }
     run_prefill_dense_linear(scratch_.smqa_attn_out, nullptr, nullptr, smqa.wo, 2, out, T, false, main_stream_);
+    if (const int bi = af_ablit_block_of(&smqa); bi >= 0) {
+        af_ablit_.apply(bi, afablit::Kind::WO, scratch_.smqa_attn_out, smqa.wo.K, out, cfg.dim, T, 0, cfg.dim, main_stream_);
+    }
     if (!defer) tp_.allreduce_bf16_inplace(out, static_cast<size_t>(T) * cfg.dim, main_stream_);
 }
 

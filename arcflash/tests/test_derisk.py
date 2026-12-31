@@ -278,6 +278,21 @@ done
             for flag in ("--derisk", "--dir", "--skip-pca", "--sync-worker", "--dry-run"):
                 self.assertIn(flag, r_help.stdout)
 
+    def test_ablit_host_dir_and_env(self):
+        real_reg = C.load_registry(os.path.join(REPO, "include/af_knobs.def"))
+        p_bad = plan(cli={"AF_ABLIT_HOST_DIR": "relative/ablit"}, reg=real_reg)
+        self.assertTrue(any("AF_ABLIT_HOST_DIR='relative/ablit' must be an absolute path" in e for e in p_bad["errors"]))
+
+        p_dir = plan(cli={"AF_ABLIT_HOST_DIR": "~/ablit-sidecar"}, reg=real_reg)
+        self.assertEqual(p_dir["errors"], [])
+        self.assertEqual(p_dir["settings"]["AF_ABLIT_HOST_DIR"]["value"], "/home/u/ablit-sidecar")
+        self.assertEqual(p_dir["knobs"]["AF_ABLIT_SIDECAR"]["value"], "/ablit")
+        self.assertTrue(any("AF_ABLIT_SIDECAR=/ablit (DECODE_NUM)" in x for x in p_dir["can_change"]))
+
+        p_file = plan(cli={"AF_ABLIT_HOST_DIR": "/data/model-ablit-r1.safetensors"}, reg=real_reg)
+        self.assertEqual(p_file["errors"], [])
+        self.assertEqual(p_file["knobs"]["AF_ABLIT_SIDECAR"]["value"], "/ablit/model-ablit-r1.safetensors")
+
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("flock"), "runs in the dev container")
 class DeriskLauncher(unittest.TestCase):

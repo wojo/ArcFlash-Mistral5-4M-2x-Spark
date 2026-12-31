@@ -97,6 +97,8 @@
   "AF_KV_ATTIC": "requires an authenticated memory loan on each rank, checked separately by the attic matrix",
   "AF_FQ3P5_MIN AF_FQ3P5_MAX": "require AF_DECODE_FQ3P5_SHADOW!=0 (DECODE_NUM), checked by memplan and matrix v11",
   "AF_MOE_HYBRID_M16": "decode T=9..16 hybrid M8/M16 chunking is gated off under AF_STRICT_SUMS=1, checked by matrix v11",
+  "AF_LAZY_NCCL": "startup-only ConnectX-7 RDMA initialization order (defers libnccl), checked by matrix v13",
+  "AF_ROCE_WFE AF_ROCE_WFE_US": "idle RDMA proxy polling sleep policy on Linux AArch64 HWCAP2_WFXT, checked by matrix v13",
   "AF_MOE_CENSUS": "test-only readback of expert counts, changes overlap and batch admission timing",
   "AF_PARK": "acts only when the KV pool runs out, which no case here does",
   "AF_SLOT_MAX_TOKENS": "refuses long prompts, it computes nothing",

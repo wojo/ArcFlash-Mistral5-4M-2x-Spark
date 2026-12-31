@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "af_ablit.h"       // [AF:AF_ABLIT_SIDECAR] [/AF]
 #include "af_cycle_trace.h" // [AF:AF_CYCLE_TRACE] [/AF]
 #include "af_page_plan.h"
 #include "af_pf_pack.h" // [AF:AF_PF_PACK] [/AF]
@@ -557,13 +558,13 @@ private:
         const int32_t* h_win,
         const ParallelVerifyRowDesc* h_pv_rows,
         const ParallelVerifyLaneDesc* h_pv_lanes);
-    // Round 6 + Round 13: Zero-sync CUDA 13 Conditional Super-Graph (MTP d=0..4 + GPU IF/SWITCH gate + TRUNK+VERIFY R=2..6)
+    // Round 6 + Round 13 + v1.3: Zero-sync CUDA 13 Conditional Super-Graph (MTP d=0..5 + GPU IF/SWITCH gate + TRUNK+VERIFY R=2..7)
     bool run_fused_spec_flash_graph(
         int slot_id, int pos_before, int mtp_base_pos, int32_t init_tok,
         bool long_ctx, bool use_draft, int max_local_k,
         const FusedSpecCondCfg& cond_cfg,
-        const DraftLaneDesc h_draft_descs[5],
-        const ParallelVerifyRowDesc h_pv_rows[6],
+        const DraftLaneDesc h_draft_descs[6],
+        const ParallelVerifyRowDesc h_pv_rows[7],
         const ParallelVerifyLaneDesc* h_pv_lane0);
     // Round 7 Bet C + Round 18 D4: Multi-lane (B=2..8) Zero-Sync 4-Rank CUDA 13 Conditional Super-Graph
     //   MTP(d=0) -> SWITCH(d=1, m1=0..B) -> SWITCH(d=2, m2=0..B) -> SWITCH/SPLIT(TRUNK+VERIFY, R=2B..4B)
@@ -888,13 +889,15 @@ private:
         int32_t* h_pin_map           = nullptr; // pinned [4 * max_logits_rows]
         int32_t* h_pin_toks          = nullptr; // pinned [max_logits_rows]
         int32_t* h_pin_acc           = nullptr; // pinned [max_logits_rows]
-        static constexpr int WIN_STRIDE        = 8;  // root + up to 7 draft slots per lane (supports K=5 MTP & K_copy<=6!)
+        static constexpr int WIN_STRIDE        = 8;  // root + up to 7 draft slots per lane (supports K=6 MTP & K_copy<=6!)
         static constexpr int PROP_STRIDE       = 4;  // up to 4 GPU MTP proposal slots per lane (multi-lane invariant!)
         static constexpr int PACK_MAP_SLOT     = 4;  // idx_map slot for pack_verify_tokens ([0..3]=MTP d=0..3)
         static constexpr int MTP_D4_MAP_SLOT   = 5;  // Round 13 B=1 K=5: dedicated d=4 gather map slot (zero collision!)
-        static constexpr int SMQA_TRUNK_SLOT   = 4;  // d_smqa_lane_batch[4]=Trunk, [5]=MTP catchup, [6]=B=1 MTP d=4
+        static constexpr int MTP_D5_MAP_SLOT   = 6;  // v1.3 B=1 K=6: dedicated d=5 gather map slot (zero collision!)
+        static constexpr int SMQA_TRUNK_SLOT   = 4;  // d_smqa_lane_batch[4]=Trunk, [5]=MTP catchup, [6]=d=4, [7]=d=5
         static constexpr int SMQA_CATCHUP_SLOT = 5;
         static constexpr int SMQA_MTP_D4_SLOT  = 6;
+        static constexpr int SMQA_MTP_D5_SLOT  = 7;
         int max_logits_rows          = 32; // max verify rows (<= 32)
         int max_win_slots            = 64; // max_slots * WIN_STRIDE (verify_window & idx_map stride)
 
@@ -981,6 +984,26 @@ private:
     uint64_t af_shadow_cut_ = 0, af_shadow_mark_ = 0;
     AfOptcBudget af_optc_budget_; // [AF:AF_SHADOW_RECHECK] [/AF]
     std::vector<DecoderBlockWeights> af_decode_blocks_; // shallow views, allocations owned by weights_
+    afablit::Sidecar af_ablit_; // [AF:AF_ABLIT_SIDECAR] opt-in 3.2 MB rank-1 corrections (zero overhead when empty)
+    int af_ablit_block_of(const GdpLayerWeights* p) const {
+        if (!af_ablit_.active()) return -1;
+        for (int i = 0; i < static_cast<int>(weights_.blocks.size()); ++i) if (&weights_.blocks[i].gdp == p) return i;
+        for (int i = 0; i < static_cast<int>(af_decode_blocks_.size()); ++i) if (&af_decode_blocks_[i].gdp == p) return i;
+        return -1;
+    }
+    int af_ablit_block_of(const SparseMqaLayerWeights* p) const {
+        if (!af_ablit_.active()) return -1;
+        for (int i = 0; i < static_cast<int>(weights_.blocks.size()); ++i) if (&weights_.blocks[i].smqa == p) return i;
+        for (int i = 0; i < static_cast<int>(af_decode_blocks_.size()); ++i) if (&af_decode_blocks_[i].smqa == p) return i;
+        return -1;
+    }
+    int af_ablit_block_of(const MoeLayerWeights* p) const {
+        if (!af_ablit_.active()) return -1;
+        for (int i = 0; i < static_cast<int>(weights_.blocks.size()); ++i) if (&weights_.blocks[i].moe == p) return i;
+        for (int i = 0; i < static_cast<int>(af_decode_blocks_.size()); ++i) if (&af_decode_blocks_[i].moe == p) return i;
+        return -1;
+    }
+    // [/AF]
     uint64_t af_fq3p5_pairs_ = 0; // admitted pair counts by family, for session identity
     int      af_mem_requests_ = 0;
     std::string af_vision_error_;               // why encode_vision_image() returned false [/AF]

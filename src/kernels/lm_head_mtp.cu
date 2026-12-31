@@ -3388,7 +3388,7 @@ __global__ void pca_dist_pack_pairs_kernel(
     RdmaSparsePair* dst  = out_pairs    + static_cast<int64_t>(b) * K_local;
 
     const bool is_stoch = (d.greedy == 0 && d.temperature > 1e-6f && d.prop_slot >= 0);
-    const int32_t eff_slot = is_stoch ? d.prop_slot : (d.logical_lane * 4 + d.draft_depth);
+    const int32_t eff_slot = (d.prop_slot >= 0) ? d.prop_slot : (d.logical_lane * 4 + d.draft_depth);
 
     if (is_stoch) {
         // Round 14 Exact Deterministic Local min_p Pre-Filter: since local_max <= global_max ALWAYS,
@@ -3502,7 +3502,8 @@ __global__ void dist_pca_draft_finalize_kernel(
     DraftLaneDesc d = descs[b];
 
     const bool is_stoch = (d.greedy == 0 && d.temperature > 1e-6f && d.prop_slot >= 0);
-    const int32_t eff_slot = is_stoch ? d.prop_slot : (d.logical_lane * 4 + d.draft_depth);
+    // [AF:AF_MTP_ADAPT_K6] Greedy lanes with an explicit prop_slot (e.g. B=1 d=0..5) reuse that slot for P809 stats.
+    const int32_t eff_slot = (d.prop_slot >= 0) ? d.prop_slot : (d.logical_lane * 4 + d.draft_depth);
 
     int32_t raw_cnt = arena_counts[eff_slot];
     if (raw_cnt > SPARSE_DRAFT_MAX_K) raw_cnt = SPARSE_DRAFT_MAX_K;
@@ -3510,7 +3511,10 @@ __global__ void dist_pca_draft_finalize_kernel(
     auto no_candidate = [&] {
         if (tid != 0) return;
         d_verify_window[d.out_win_idx] = 0;
-        if (!is_stoch) return;
+        if (!is_stoch) {
+            if (out_stats != nullptr && eff_slot >= 0) out_stats[eff_slot] = DraftRowStats{};
+            return;
+        }
         arena_counts[d.prop_slot]    = 0;
         arena_sampled_q[d.prop_slot] = 1.0;
         if (out_stats != nullptr) out_stats[d.prop_slot] = DraftRowStats{};
@@ -3558,7 +3562,38 @@ __global__ void dist_pca_draft_finalize_kernel(
     if (gargmax == AF_NO_TOKEN) { no_candidate(); return; }   // [AF:NAN_GUARD] [/AF]
 
     if (!is_stoch) {
-        if (tid == 0) d_verify_window[d.out_win_idx] = gargmax;
+        // [AF:AF_MTP_ADAPT_K6] P809 greedy confidence: compute T=1 softmax probability of argmax and entropy
+        // over the shortlist logits (deterministic FP64 sum, zero draft-token change).
+        if (out_stats != nullptr && eff_slot >= 0) {
+            double local_z = 0.0;
+            double local_wl = 0.0;
+            for (int m = tid; m < raw_cnt; m += blockDim.x) {
+                const double diff = out_probs[m] - gmax;
+                const double w    = exp(diff);
+                local_z  += w;
+                local_wl += w * diff;
+            }
+            const double wz  = warp_reduce_sum_f64(local_z);
+            const double wwl = warp_reduce_sum_f64(local_wl);
+            if (lane == 0) { s_dval[warp] = wz; s_bp[warp] = wwl; }
+            __syncthreads();
+            if (tid == 0) {
+                double tot_z = 0.0, tot_wl = 0.0;
+                for (int w = 0; w < 8; ++w) { tot_z += s_dval[w]; tot_wl += s_bp[w]; }
+                const double pmax = (tot_z > 0.0) ? (1.0 / tot_z) : 1.0;
+                const double ent  = (tot_z > 0.0) ? fmax(0.0, log(tot_z) - (tot_wl / tot_z)) : 0.0;
+                DraftRowStats st{};
+                st.p_max         = static_cast<float>(pmax);
+                st.top12_gap     = static_cast<float>(pmax);
+                st.entropy       = static_cast<float>(ent);
+                st.log_q_sampled = static_cast<float>(log(fmax(pmax, 1e-12)));
+                st.support_cnt   = raw_cnt;
+                out_stats[eff_slot] = st;
+                d_verify_window[d.out_win_idx] = gargmax;
+            }
+        } else if (tid == 0) {
+            d_verify_window[d.out_win_idx] = gargmax;
+        }
         return;
     }
 

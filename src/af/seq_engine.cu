@@ -146,7 +146,7 @@ bool NemoChonkEngine::seq_attach() {
 
 // Rank 0 decides per chunk and tells rank 1 in the FORWARD_TRUNK_RANGE header.
 bool NemoChonkEngine::seq_takes_chunk(int T, bool whole_model, bool spec_snapshots, const __nv_bfloat16* wide_buf, const __nv_bfloat16* out_final_hidden) const {
-    return seq_trunk_.ready() && whole_model && !spec_snapshots && T >= SEQ_MIN_ROWS && T <= seq_wire_.max_batch &&
+    return !af_ablit_.active() && seq_trunk_.ready() && whole_model && !spec_snapshots && T >= SEQ_MIN_ROWS && T <= seq_wire_.max_batch &&
            wide_buf == scratch_.wide_streams && out_final_hidden != nullptr;
 }
 

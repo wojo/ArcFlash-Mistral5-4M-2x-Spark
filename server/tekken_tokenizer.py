@@ -11,6 +11,7 @@ Supports:
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
@@ -148,6 +149,39 @@ def pair_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def split_for_parallel_encode(text: str, min_chunk: int = 16384, max_chunks: int = 4) -> list[str]:
+    """Split a long string strictly on `\\n\\n` followed by an ASCII alphanumeric character.
+
+    Tekken's BPE pre-tokenization regex matches `\\s*[\\r\\n]+` greedily and never merges across
+    `\\n\\n` into a following ASCII letter or digit, so encoding each slice independently produces
+    identical token IDs to single-threaded encoding.
+    """
+    n = len(text)
+    if n < min_chunk * 2:
+        return [text]
+    target = max(min_chunk, n // max_chunks)
+    chunks: list[str] = []
+    start = 0
+    while start < n and len(chunks) + 1 < max_chunks:
+        probe = start + target
+        if probe >= n - min_chunk // 2:
+            break
+        cut = -1
+        pos = text.find("\n\n", probe)
+        while pos != -1 and pos + 2 < n:
+            nxt = text[pos + 2]
+            if nxt.isascii() and nxt.isalnum():
+                cut = pos + 2
+                break
+            pos = text.find("\n\n", pos + 1)
+        if cut < 0:
+            break
+        chunks.append(text[start:cut])
+        start = cut
+    chunks.append(text[start:])
+    return chunks
+
+
 class TekkenTokenizer:
     def __init__(self, model_dir: str) -> None:
         self.model_dir = model_dir
@@ -167,11 +201,37 @@ class TekkenTokenizer:
             self._mc_tok = MistralTokenizer.from_file(self.tekken_path)
             self.eos_id = self._mc_tok.instruct_tokenizer.tokenizer.eos_id
             self.bos_id = self._mc_tok.instruct_tokenizer.tokenizer.bos_id
+            self._install_parallel_encode_hook()
             print(f"[tokenizer] Loaded official mistral_common Tekken v15 ({self.tekken_path})", flush=True)
         except Exception as exc:
             print(f"[tokenizer] mistral_common unavailable ({exc}); using pure-Python fallback", flush=True)
             if os.path.exists(self.tekken_path):
                 self._load_raw_tekken(self.tekken_path)
+
+    def _install_parallel_encode_hook(self) -> None:
+        if os.environ.get("NC_PARALLEL_TOKENIZE", "1") == "0" or self._mc_tok is None:
+            return
+        inner = getattr(getattr(self._mc_tok, "instruct_tokenizer", None), "tokenizer", None)
+        orig_encode = getattr(inner, "encode", None)
+        if inner is None or not callable(orig_encode):
+            return
+        self._par_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tekken-par")
+
+        def _par_encode(s: str, bos: bool = False, eos: bool = False, *args: Any, **kwargs: Any) -> list[int]:
+            if not bos and not eos and not args and not kwargs and isinstance(s, str) and len(s) >= 65536:
+                parts = split_for_parallel_encode(s, min_chunk=16384, max_chunks=4)
+                if len(parts) > 1:
+                    encoded_parts = list(self._par_pool.map(lambda p: orig_encode(p, bos=False, eos=False), parts))
+                    out: list[int] = []
+                    for ep in encoded_parts:
+                        out.extend(ep)
+                    return out
+            return orig_encode(s, bos=bos, eos=eos, *args, **kwargs)
+
+        try:
+            inner.encode = _par_encode  # type: ignore[method-assign]
+        except Exception:
+            pass
 
     def _load_raw_tekken(self, path: str) -> None:
         with open(path, "r", encoding="utf-8") as f:

@@ -83,6 +83,7 @@ LAUNCH: dict[str, Setting] = dict([
     _s("AF_MODEL_NAME", "str", "NemoChonk-Flash-422B-FITQ2-3.5bpw", "model name in the API"),
     _s("AF_DERISK", "bool", 0, "use the Derisked FITQ2 checkpoint and model name"),
     _s("AF_WEIGHT_OVERLAY", "str", "", "optional weight overlay safetensors file or folder mounted at /overlay"),
+    _s("AF_ABLIT_HOST_DIR", "str", "", "optional rank-1 ablit sidecar file or folder mounted at /ablit (sets AF_ABLIT_SIDECAR)"),
     _s("AF_WORKER_WEIGHTS", "enum", "auto", "where rank 1 reads the weights", choices=("auto", "local", "nfs")),
     _s("AF_WORKER_MODEL_DIR", "str", "", "checkpoint folder on rank 1, default: same path"),
     _s("AF_PCA_SIDECAR", "str", "auto", "PCA draft head file inside AF_MODEL_DIR, auto, or none"),
@@ -454,7 +455,7 @@ def hint(name: str, known) -> str:
 
 
 # Text knobs that can change a token. The registry has a numerics class for numbers only.
-NUMERIC_TEXT = {"AF_MTP_ADAPTER": "DECODE_NUM"}
+NUMERIC_TEXT = {"AF_MTP_ADAPTER": "DECODE_NUM", "AF_ABLIT_SIDECAR": "DECODE_NUM"}
 
 
 def numerics_of(k: Knob) -> str:
@@ -670,10 +671,15 @@ def _derive(plan, home, root):
     fill("AF_WORKER_MODEL_DIR", st["AF_MODEL_DIR"]["value"])
     fill("AF_RUN_DIR", os.path.join(root, "arcflash/state/run") if root else "arcflash/state/run")
     fill("AF_SESSION_HOST_DIR", os.path.join(home, ".cache/arcflash-m5/sessions"))
-    for n in ("AF_MODEL_DIR", "AF_WORKER_MODEL_DIR", "AF_WEIGHT_OVERLAY", "AF_RUN_DIR", "AF_SESSION_HOST_DIR", "AF_LINKS_FILE", "AF_PCA_SIDECAR"):
+    for n in ("AF_MODEL_DIR", "AF_WORKER_MODEL_DIR", "AF_WEIGHT_OVERLAY", "AF_ABLIT_HOST_DIR", "AF_RUN_DIR", "AF_SESSION_HOST_DIR", "AF_LINKS_FILE", "AF_PCA_SIDECAR"):
         v = st[n]["value"]
         if v == "~" or v.startswith("~/"):
             st[n]["value"] = home + v[1:]
+    if st["AF_ABLIT_HOST_DIR"]["value"] and "AF_ABLIT_SIDECAR" in plan["knobs"] and plan["knobs"]["AF_ABLIT_SIDECAR"]["value"] == "":
+        ab_host = st["AF_ABLIT_HOST_DIR"]["value"]
+        ab_target = "/ablit/model-ablit-r1.safetensors" if ab_host.endswith(".safetensors") else "/ablit"
+        plan["knobs"]["AF_ABLIT_SIDECAR"].update(value=ab_target, source="launcher")
+        plan["can_change"] = can_change({n: r["value"] for n, r in plan["knobs"].items()}, {n: Knob(n, r["klass"], "" if r["numerics"] == "STRING" else r["numerics"], r["default"], r["off"], None, None, "") for n, r in plan["knobs"].items()})
     if knob_on(plan, "AF_SESSION_DISK") and "AF_SESSION_DIR" in plan["knobs"] and plan["knobs"]["AF_SESSION_DIR"]["value"] == "":
         plan["knobs"]["AF_SESSION_DIR"].update(value=CONTAINER_SESSION_DIR, source="launcher")
     pages = int(val(plan, "AF_POOL_TOKENS")) // KV_PAGE_TOKENS
@@ -747,6 +753,9 @@ def _validate(plan, preset, registry, need_pair):
     ov = val(plan, "AF_WEIGHT_OVERLAY")
     if ov and not ov.startswith("/"):
         err(f"AF_WEIGHT_OVERLAY={ov!r} must be an absolute path")
+    ab = val(plan, "AF_ABLIT_HOST_DIR")
+    if ab and not ab.startswith("/"):
+        err(f"AF_ABLIT_HOST_DIR={ab!r} must be an absolute path")
     if knob_on(plan, "AF_SCRATCH_ARENA") and knob_on(plan, "AF_TP2_SEQ_TRUNK"):
         warn("AF_SCRATCH_ARENA with AF_TP2_SEQ_TRUNK: both reuse the wide prefill buffers and the pair has never run on hardware. "
              "Boot once with AF_SCRATCH_CANARY=1 AF_RDMA_ORDER=2 before trusting it")

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import gc
 import hmac
 import json
 import os
@@ -28,6 +29,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("RAYON_NUM_THREADS", "1")
 
 from tekken_tokenizer import IMAGE_FORMATS, TekkenTokenizer, legacy_tool_calls, new_call_id, split_think_prefix
+from tool_arg_order import ToolArgOrderCache
 
 NO_TOKENIZER = 78       # [AF:TOKENIZER_CHECK] exit code of a worker that refuses to start (EX_CONFIG) [/AF]
 
@@ -447,6 +449,17 @@ def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
                     "Invalid response_format.json_schema: expected an object containing a dict 'schema'.",
                 )
             schema_obj = js["schema"]
+            _valid_js_types = {"object", "array", "string", "number", "integer", "boolean", "null"}
+            if "type" in schema_obj:
+                st = schema_obj["type"]
+                if isinstance(st, str):
+                    if st not in _valid_js_types:
+                        return "response_format", f"Invalid JSON Schema type={st!r}."
+                elif isinstance(st, list):
+                    if not st or not all(isinstance(x, str) and x in _valid_js_types for x in st):
+                        return "response_format", f"Invalid JSON Schema type={st!r}."
+                else:
+                    return "response_format", f"Invalid JSON Schema type={st!r}."
             try:
                 import jsonschema  # type: ignore
                 jsonschema.Draft202012Validator.check_schema(schema_obj)
@@ -876,6 +889,9 @@ def make_handler(
     max_output_tokens: int | None = None,
     strict_model: bool = False,
 ):
+    tool_arg_order_enabled = os.environ.get("NC_PRESERVE_TOOL_ARG_ORDER", "1") != "0"
+    tool_arg_cache = ToolArgOrderCache() if tool_arg_order_enabled else None
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
@@ -1202,6 +1218,13 @@ def make_handler(
                 selected = body["tool_choice"]["function"]["name"]
                 tools = [tool for tool in tools if tool["function"]["name"] == selected]
 
+            caller_hash = (
+                tool_arg_cache.caller_hash(self.headers.get("Authorization") or self.headers.get("x-api-key") or "")
+                if tool_arg_cache is not None else ""
+            )
+            if tool_arg_cache is not None:
+                messages = tool_arg_cache.restore_messages(caller_hash, messages)
+
             tmp_img_paths: list[str] = []
             leases: list[Any] = []
             sse_open = False
@@ -1336,8 +1359,24 @@ def make_handler(
                         }
                         sse_buf.extend(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
 
+                    stream_tc_accum: dict[int, dict[str, Any]] = {}
+
                     def _emit_tc_deltas(deltas: list[dict[str, Any]]) -> None:
                         if deltas:
+                            if tool_arg_cache is not None:
+                                for d in deltas:
+                                    if not isinstance(d, dict):
+                                        continue
+                                    idx = int(d.get("index", 0))
+                                    ent = stream_tc_accum.setdefault(idx, {"id": "", "function": {"name": "", "arguments": ""}})
+                                    if d.get("id"):
+                                        ent["id"] = str(d["id"])
+                                    fn = d.get("function")
+                                    if isinstance(fn, dict):
+                                        if fn.get("name"):
+                                            ent["function"]["name"] += str(fn["name"])
+                                        if fn.get("arguments"):
+                                            ent["function"]["arguments"] += str(fn["arguments"])
                             _append_delta({"tool_calls": deltas})
 
                     def _write_end_chunk(reason: str, p_toks: int, c_toks: int, g_toks: int, r_toks: int) -> bool:
@@ -1534,6 +1573,8 @@ def make_handler(
                                     break
                                 sse_buf.clear()
 
+                            if finish_reason == "tool_calls" and tool_arg_cache is not None and stream_tc_accum:
+                                tool_arg_cache.record(caller_hash, [stream_tc_accum[k] for k in sorted(stream_tc_accum)])
                             if not _write_end_chunk(
                                 finish_reason,
                                 ev.get("prompt_tokens", len(prompt_ids)),
@@ -1605,6 +1646,8 @@ def make_handler(
                     msg[reasoning_field] = reasoning
                 if tool_calls:
                     msg["tool_calls"] = tool_calls
+                    if saw_eos and tool_arg_cache is not None:
+                        tool_arg_cache.record(caller_hash, tool_calls)
 
                 p_toks = stats.get("prompt_tokens", len(prompt_ids))
                 c_toks = stats.get("cached_tokens", 0)
@@ -1735,6 +1778,13 @@ def make_handler(
                 except ValueError as exc:
                     self._send_anthropic_error(400, "invalid_request_error", str(exc))
                     return
+
+            caller_hash = (
+                tool_arg_cache.caller_hash(self.headers.get("Authorization") or self.headers.get("x-api-key") or "")
+                if tool_arg_cache is not None else ""
+            )
+            if tool_arg_cache is not None:
+                messages = tool_arg_cache.restore_messages(caller_hash, messages)
 
             tmp_img_paths: list[str] = []
             leases: list[Any] = []
@@ -2768,6 +2818,9 @@ def main() -> None:
                      strict_model=args.strict_model),                                         # [AF:MODEL_CHECK] [/AF]
         reuse_port=args.reuse_port,
     )
+    if os.environ.get("NC_GC_FREEZE", "1") != "0":
+        gc.collect()
+        gc.freeze()
     print(
         f"[http-w{wid}] OpenAI-compatible multimodal server listening on http://{args.host}:{args.port} "
         f"(reuse_port={args.reuse_port}, shm_ring={'on' if shm_ring._ring else 'fallback'})",

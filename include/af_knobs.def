@@ -313,6 +313,15 @@ AF_RULE("AF_MOE_WAVE_ACCUM!=0 AF_MOE_CHASE!=0", "AF_MOE_WAVE_ACCUM=1 replaces og
 // --- Hybrid M8/M16 decode MoE chunks (T=9..16, NemoChonk-Engine #86) ---
 AF_KNOB(AF_MOE_HYBRID_M16, GRAPH, SAME_BITS, 0, 0, 0, 1, "decode MoE (T=9..16): cold experts (<=8) use M8 chunks and hot experts (9..16) use one M16 chunk over existing d_chunks128 workspace")
 
+// --- v1.3 confidence-adaptive K=6 MTP, joint copy+MTP, lazy NCCL, 64-bit RoCE WFE, and rank-1 ablit sidecar ---
+AF_KNOB(AF_MTP_ADAPT_K6, BOOT, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2: confidence-adaptive recursive MTP up to K=6 in B=1 conditional super-graph and P809 T=1 argmax confidence for greedy T=0 lanes (B=1..8)")
+AF_KNOB(AF_MTP_FIRST1, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "cap a request's first decode round after prefill at K=1 draft for lower TTFT (P3264)")
+AF_KNOB(AF_COPY_JOINT_MTP, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "joint Copy + MTP multi-lane admission across mixed greedy/sampled lanes within ROW_LIMIT=32 (P168)")
+AF_KNOB(AF_LAZY_NCCL, BOOT, SAME_BITS, 0, 0, 0, 1, "TP>1: initialize direct ConnectX-7 RDMA first and defer dlopen(libnccl) + ncclCommInitRank unless RDMA fails or a fallback collective runs (~400-600 MiB/rank saved)")
+AF_KNOB(AF_ROCE_WFE, BOOT, SAME_BITS, 0, 0, 0, 1, "Linux AArch64 + HWCAP2_WFXT: watchdog-safe 64-bit LDXR + bounded WFET idle parking in the ConnectX-7 RDMA proxy thread after draining all completions")
+AF_KNOB(AF_ROCE_WFE_US, BOOT, SAME_BITS, 30, 30, 10, 200, "with AF_ROCE_WFE=1: maximum WFET slice in microseconds (clamped to next CQ/guard monotonic deadline; 20-50 us recommended)")
+AF_SKNOB(AF_ABLIT_SIDECAR, BOOT, "", "TP2, numerics DECODE_NUM: optional folder with model-ablit-r1.safetensors (80 rank-1 corrections W' = W - c*q*z^T on blocks 18-49; zero extra RDMA; empty = off)")
+
 #undef AF_KNOB
 #undef AF_SKNOB
 #undef AF_RULE
