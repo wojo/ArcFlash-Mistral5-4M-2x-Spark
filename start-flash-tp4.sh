@@ -331,8 +331,18 @@ esac
 command -v docker >/dev/null 2>&1 || die "docker is not installed on $(hostname)."
 
 USE_SYSTEMD=0
-if command -v systemd-run >/dev/null 2>&1 && [[ "$(systemctl --user is-system-running 2>/dev/null || true)" =~ ^(running|degraded)$ ]]; then
-  USE_SYSTEMD=1
+if [[ "${NC_USE_SYSTEMD:-auto}" != "0" ]] && command -v systemd-run >/dev/null 2>&1 && \
+   [[ "$(systemctl --user is-system-running 2>/dev/null || true)" =~ ^(running|degraded)$ ]]; then
+  if [[ "${NC_USE_SYSTEMD:-auto}" == "1" ]]; then
+    USE_SYSTEMD=1
+  else
+    _nc_user="${USER:-$(id -un)}"
+    _nc_linger="$(loginctl show-user "${_nc_user}" -p Linger --value 2>/dev/null || true)"
+    if [[ "${_nc_linger}" == "yes" || -f "/var/lib/systemd/linger/${_nc_user}" ]]; then
+      USE_SYSTEMD=1
+    fi
+    unset _nc_user _nc_linger
+  fi
 fi
 
 # Engine CLI arguments (TP=4 contract for nemochonk_engine):
@@ -384,6 +394,13 @@ DOCKER_RUN_COMMON=(
   --ulimit core=0
 )
 [[ ! -e /dev/infiniband ]] || DOCKER_RUN_COMMON+=(--device /dev/infiniband)
+# NC_SPARK_ATTIC=1 keeps the saved prompt states in the display carveout that atticd lends (both ranks).
+# atticd's socket and key are root only, so rank 0 runs as root too (the worker rank always did).
+if [[ "${NC_SPARK_ATTIC:-0}" == "1" ]]; then
+  DOCKER_RUN_COMMON+=(-v /run/spark-attic:/run/spark-attic -v /etc/spark-attic/key:/etc/spark-attic/key:ro
+    -e NC_SPARK_ATTIC=1 -e SPARK_ATTIC_KEY_FILE=/etc/spark-attic/key)
+  RANK0_USER="0:0"
+fi
 
 archive_previous_logs() {
   local has_logs=0

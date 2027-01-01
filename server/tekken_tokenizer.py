@@ -182,6 +182,29 @@ def split_for_parallel_encode(text: str, min_chunk: int = 16384, max_chunks: int
     return chunks
 
 
+def _normalize_mc_response_format(rf: Any) -> dict[str, Any] | None:
+    """Normalize an OpenAI response_format dict for mistral_common's strict Pydantic models."""
+    if not isinstance(rf, dict):
+        return None
+    rf_type = rf.get("type")
+    if rf_type == "json_object":
+        return {"type": "json_object"}
+    if rf_type == "json_schema" and isinstance(rf.get("json_schema"), dict):
+        js = rf["json_schema"]
+        if not isinstance(js.get("schema"), dict):
+            return None
+        mc_js: dict[str, Any] = {
+            "name": js["name"] if isinstance(js.get("name"), str) and js["name"] else "response",
+            "schema": js["schema"],
+        }
+        if isinstance(js.get("description"), str):
+            mc_js["description"] = js["description"]
+        if isinstance(js.get("strict"), bool):
+            mc_js["strict"] = js["strict"]
+        return {"type": "json_schema", "json_schema": mc_js}
+    return None
+
+
 class TekkenTokenizer:
     def __init__(self, model_dir: str) -> None:
         self.model_dir = model_dir
@@ -267,12 +290,15 @@ class TekkenTokenizer:
         reasoning_effort: str = "high",
         tools: list[dict[str, Any]] | None = None,
         continue_final: bool = False,
+        response_format: dict[str, Any] | None = None,
     ) -> tuple[list[int], list[tuple[int, int, bytes]]]:
         """Return `(token_ids, preprocessed_images)` where each image is `(H, W, chw_f32_bytes)`.
 
         With `continue_final`, a final assistant message is a prefix the model continues, with no end of turn."""
         if self._mc_tok is not None:
-            return self._encode_chat_mistral_common(messages, reasoning_effort, tools, continue_final)
+            return self._encode_chat_mistral_common(
+                messages, reasoning_effort, tools, continue_final, response_format=response_format
+            )
         if tools or any(m.get("role") == "tool" or m.get("tool_calls") for m in messages):
             raise ValueError("tool calls need mistral_common, the fallback template has none (run ./scripts/setup_wsl.sh)")
         return self._encode_chat_fallback(messages)
@@ -296,6 +322,7 @@ class TekkenTokenizer:
         reasoning_effort: str,
         tools: list[dict[str, Any]] | None,
         continue_final: bool = False,
+        response_format: dict[str, Any] | None = None,
     ) -> tuple[list[int], list[tuple[int, int, bytes]]]:
         from mistral_common.protocol.instruct.chunk import ThinkChunk  # type: ignore
         from mistral_common.protocol.instruct.messages import (  # type: ignore
@@ -429,25 +456,41 @@ class TekkenTokenizer:
         eff_map = {"low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
         norm_effort = eff_map.get(str(reasoning_effort).lower()) if reasoning_effort else None
 
-        # Handle Mistral v15 model_settings / reasoning_effort gracefully across mistral-common versions
+        # Handle Mistral v15 reasoning_effort + response_format ([MODEL_SETTINGS]) across mistral-common versions.
+        mc_rf = _normalize_mc_response_format(response_format)
+        mc_ms = None
         if norm_effort is not None:
             try:
                 from mistral_common.protocol.instruct.request import ModelSettings  # type: ignore
 
-                req_kwargs["model_settings"] = ModelSettings(reasoning_effort=norm_effort)
-                req = ChatCompletionRequest(**req_kwargs)
+                mc_ms = ModelSettings(reasoning_effort=norm_effort)
             except Exception:
-                req_kwargs.pop("model_settings", None)
-                try:
-                    req_kwargs["reasoning_effort"] = norm_effort
-                    req = ChatCompletionRequest(**req_kwargs)
-                except Exception:
-                    req_kwargs.pop("reasoning_effort", None)
-                    req = ChatCompletionRequest(**req_kwargs)
-        else:
-            req = ChatCompletionRequest(**req_kwargs)
+                mc_ms = None
+        candidates: list[dict[str, Any]] = []
+        if norm_effort is not None and mc_rf is not None:
+            candidates.append({"reasoning_effort": norm_effort, "response_format": mc_rf})
+            if mc_ms is not None:
+                candidates.append({"model_settings": mc_ms, "response_format": mc_rf})
+        if norm_effort is not None:
+            candidates.append({"reasoning_effort": norm_effort})
+            if mc_ms is not None:
+                candidates.append({"model_settings": mc_ms})
+        if mc_rf is not None:
+            candidates.append({"response_format": mc_rf})
+        candidates.append({})
 
-        enc = self._mc_tok.encode_chat_completion(req)
+        enc = None
+        last_exc: Exception | None = None
+        for extra in candidates:
+            try:
+                req = ChatCompletionRequest(**req_kwargs, **extra)
+                enc = self._mc_tok.encode_chat_completion(req)
+                break
+            except Exception as exc:
+                last_exc = exc
+        if enc is None:
+            assert last_exc is not None
+            raise last_exc
         images_out: list[tuple[int, int, bytes]] = []
         for arr in getattr(enc, "images", []) or []:
             # mistral_common returns float32 CHW array [3, H, W] (already resized to mult of 28 & normalized!)

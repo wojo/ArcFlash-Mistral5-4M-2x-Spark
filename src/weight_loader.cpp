@@ -1713,7 +1713,10 @@ bool load_pca_sidecar(const std::string& path, ModelWeights& w, cudaStream_t str
                       int vocab_row0 = 0, int vocab_local_req = 0, int tile_rows = 1024) {
     if (path.empty()) return false;
     std::ifstream f(path, std::ios::binary);
-    if (!f.is_open()) return false;
+    if (!f.is_open()) {
+        std::fprintf(stderr, "[loader] Failed to open PCA sidecar %s\n", path.c_str());
+        return false;
+    }
 
     char magic[8]{};
     f.read(magic, 8);
@@ -2367,9 +2370,20 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
     if (!rt.pca_sidecar_path.empty()) {
         if (shard_lm_head) {
             const int vloc = cfg.vocab_size / tp;
-            load_pca_sidecar(rt.pca_sidecar_path, w, stream, rank * vloc, vloc, 512);
+            if (!load_pca_sidecar(rt.pca_sidecar_path, w, stream, rank * vloc, vloc, 512)) {
+                std::fprintf(stderr,
+                             "[loader] Fatal: rank %d/%d failed to load TP-sharded PCA sidecar '%s'. "
+                             "All TP ranks must load the same --pca-sidecar (or omit it on all ranks) to prevent collective mismatch.\n",
+                             rank, tp, rt.pca_sidecar_path.c_str());
+                cleanup_staging();
+                return false;
+            }
         } else if (rank == 0) {
-            load_pca_sidecar(rt.pca_sidecar_path, w, stream, 0, cfg.vocab_size, 1024);
+            if (!load_pca_sidecar(rt.pca_sidecar_path, w, stream, 0, cfg.vocab_size, 1024)) {
+                std::fprintf(stderr,
+                             "[loader] Warning: failed to load PCA sidecar '%s'; falling back to full LM head.\n",
+                             rt.pca_sidecar_path.c_str());
+            }
         }
     }
     if (!af_str(AF_MTP_ADAPTER).empty() && !load_mtp_adapter(af_str(AF_MTP_ADAPTER), w, stream)) return false; // [AF:MTP_ADAPTER] [/AF]

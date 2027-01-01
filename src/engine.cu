@@ -377,6 +377,87 @@ void SequenceState::free_all() {
 // NemoChonkEngine implementation
 // ============================================================================
 
+// Keep at most NC_GRAPH_CACHE_MAX captured CUDA graphs (0 = keep all, the default). Each graph costs host and
+// GPU memory that is never given back otherwise; on TP=2 a long 8-agent run captures several hundred shapes.
+// Called on a cache miss, before the new graph is captured. Every use site re-captures a missing graph.
+void NemoChonkEngine::graph_cache_make_room(size_t incoming) {
+    static const long max_keep = []() {
+        const char* e = std::getenv("NC_GRAPH_CACHE_MAX");
+        const long v = e ? std::atol(e) : 0;
+        return v <= 0 ? 0L : std::max(32L, v);
+    }();
+    if (max_keep <= 0) return;
+    std::unordered_map<uint64_t, cudaGraphExec_t>* single_maps[nc::GK_COUNT] = {
+        &trunk_graphs_, &ext_trunk_graphs_, &mtp_draft_graphs_,
+        &fused_spec_graphs_, nullptr, &mtp_cache_only_graphs_};
+    size_t kept = 0;
+    for (int k = 0; k < nc::GK_COUNT; ++k) {
+        if (single_maps[k]) kept += single_maps[k]->size();
+    }
+    for (const auto& kv : fused_spec_trunk_graphs_) {
+        for (auto ex : kv.second) {
+            if (ex != nullptr) ++kept;
+        }
+    }
+    const size_t drop = nc::GraphLru::excess(kept, incoming, max_keep);
+    if (drop == 0) return;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(main_stream_, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return;
+    NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));   // no kept graph is still running when it is destroyed
+    size_t done = 0;
+    while (done < drop) {
+        nc::GraphVictim v;
+        for (int k = 0; k < nc::GK_COUNT; ++k) {
+            if (single_maps[k]) graph_lru_.scan(k, *single_maps[k], v);
+        }
+        graph_lru_.scan(nc::GK_FUSED_TRUNK, fused_spec_trunk_graphs_, v);
+        if (v.kind < 0) break;
+        if (v.kind == nc::GK_FUSED_TRUNK) {
+            auto it = fused_spec_trunk_graphs_.find(v.key);
+            if (it != fused_spec_trunk_graphs_.end()) {
+                for (auto ex : it->second) {
+                    if (ex) {
+                        NC_CUDA_CHECK(cudaGraphExecDestroy(ex));
+                        ++done;
+                    }
+                }
+                fused_spec_trunk_graphs_.erase(it);
+            }
+            graph_lru_.forget(nc::GK_FUSED_TRUNK, v.key);
+        } else {
+            auto* m = single_maps[v.kind];
+            auto it = m->find(v.key);
+            if (it != m->end()) {
+                if (it->second) NC_CUDA_CHECK(cudaGraphExecDestroy(it->second));
+                m->erase(it);
+                ++done;
+            }
+            graph_lru_.forget(v.kind, v.key);
+            // Paired B=1 split-trunk vector keyed by the same fkey: drop it with its parent draft graph.
+            if (v.kind == nc::GK_FUSED) {
+                auto tit = fused_spec_trunk_graphs_.find(v.key);
+                if (tit != fused_spec_trunk_graphs_.end()) {
+                    for (auto ex : tit->second) {
+                        if (ex) {
+                            NC_CUDA_CHECK(cudaGraphExecDestroy(ex));
+                            ++done;
+                        }
+                    }
+                    fused_spec_trunk_graphs_.erase(tit);
+                    graph_lru_.forget(nc::GK_FUSED_TRUNK, v.key);
+                }
+            }
+        }
+    }
+    const uint64_t before = graph_evictions_;
+    graph_evictions_ += done;
+    if (tp_.is_master() && (before == 0 || (before >> 5) != (graph_evictions_ >> 5))) {
+        std::printf("[graph] cache limit %ld: %llu dropped so far, %zu kept\n", max_keep,
+                    static_cast<unsigned long long>(graph_evictions_), (done <= kept) ? (kept - done) : 0);
+        std::fflush(stdout);
+    }
+}
+
 NemoChonkEngine::~NemoChonkEngine() {
     af_disk_.reset(); // [AF:SESSION_DISK] its threads use the streams, the pool and the listening socket [/AF]
     af_strict_report(tp_.rank()); // [AF:AF_STRICT_SUMS] [/AF]
@@ -414,10 +495,12 @@ NemoChonkEngine::~NemoChonkEngine() {
     }
     mtp_cache_only_graphs_.clear();
     for (auto& gp : global_prefixes_) {
+        if (prefix_attic_.ptr() != nullptr) break; // slices of the borrowed range: released as one below
         if (gp.gdp_conv_state) cudaFree(gp.gdp_conv_state);
         if (gp.gdp_ssm_state)  cudaFree(gp.gdp_ssm_state);
         if (gp.last_hidden)    cudaFree(gp.last_hidden);
     }
+    prefix_attic_.release();
     global_prefixes_.clear();
     free_scratchpads();
     for (auto& st : slots_) st.free_all();
@@ -1119,10 +1202,15 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         if (const char* e = std::getenv("NC_PREFIX_GLOBAL_LRU")) {
             global_lru_entries = std::max(1, std::min(64, std::atoi(e)));
         }
+        const bool use_prefix_attic = AtticRange::requested();
+        if (use_prefix_attic && use_attic) {
+            std::fprintf(stderr, "[attic] Fatal: NC_SPARK_ATTIC=1 cannot combine with AF_KV_ATTIC=1 (display carveout is already borrowed by AF_KV_ATTIC).\n");
+            return false;
+        }
         size_t per_slot_gdp = static_cast<size_t>(SequenceState::GDP_RING_SLOTS) * conv_bytes + ssm_bytes + replay_bytes;
         size_t per_prefix_bytes = conv_bytes + ssm_bytes + hid_bytes;
         size_t non_kv_state = static_cast<size_t>(actual_slots) * per_slot_gdp +
-                              static_cast<size_t>(global_lru_entries) * per_prefix_bytes;
+                              (use_prefix_attic ? 0 : static_cast<size_t>(global_lru_entries) * per_prefix_bytes);
 
         // Default 16384 pages for Nano (9L = 23.2 GiB); 8192 pages for Flash (13L = 16.8 GiB, 2M pooled tokens!)
         int req_pages = (n_smqa_tot > 9) ? 8192 : 16384;
@@ -1171,11 +1259,35 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
             total_state_all += slots_[s].total_state_bytes;
         }
         global_prefixes_.resize(static_cast<size_t>(global_lru_entries));
+        uint8_t* attic_at = nullptr;
+        auto pad4k = [](size_t v) { return (v + 4095) & ~size_t(4095); };
+        if (use_prefix_attic) {
+            const size_t need = global_prefixes_.size() * (pad4k(conv_bytes) + pad4k(ssm_bytes) + pad4k(hid_bytes));
+            int dev = 0;
+            NC_CUDA_CHECK(cudaGetDevice(&dev));
+            std::string err;
+            if (!prefix_attic_.borrow(need, dev, 25, err)) {
+                std::fprintf(stderr, "[attic] Fatal: NC_SPARK_ATTIC=1 but %s\n", err.c_str());
+                return false;
+            }
+            attic_at = prefix_attic_.ptr();
+            std::printf("[attic] %zu saved prompt states (%.0f MiB) are in the display carveout (%zu MiB borrowed)\n",
+                        global_prefixes_.size(), need / (1024.0 * 1024.0), prefix_attic_.size() >> 20);
+            std::fflush(stdout);
+        }
+        auto prefix_alloc = [&](auto*& p, size_t n) {
+            if (attic_at != nullptr) {
+                p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(attic_at);
+                attic_at += pad4k(n);
+            } else {
+                NC_CUDA_CHECK(cudaMalloc(&p, n));
+                total_state_all += n;
+            }
+        };
         for (auto& gp : global_prefixes_) {
-            NC_CUDA_CHECK(cudaMalloc(&gp.gdp_conv_state, conv_bytes));
-            NC_CUDA_CHECK(cudaMalloc(&gp.gdp_ssm_state, ssm_bytes));
-            NC_CUDA_CHECK(cudaMalloc(&gp.last_hidden, hid_bytes));
-            total_state_all += per_prefix_bytes;
+            prefix_alloc(gp.gdp_conv_state, conv_bytes);
+            prefix_alloc(gp.gdp_ssm_state, ssm_bytes);
+            prefix_alloc(gp.last_hidden, hid_bytes);
         }
         total_state_all += kv_pool_.total_bytes;
 
@@ -7724,6 +7836,7 @@ bool NemoChonkEngine::run_mtp_step_flash_graph(
                         (long_ctx ? 1ULL : 0ULL);
         auto it = mtp_draft_graphs_.find(mkey);
         if (it == mtp_draft_graphs_.end()) {
+            graph_cache_make_room(1);
             ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
             cudaGraph_t graph = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
@@ -7739,6 +7852,7 @@ bool NemoChonkEngine::run_mtp_step_flash_graph(
                 std::fflush(stdout);
             }
         }
+        graph_lru_.touch(nc::GK_MTP_DRAFT, it->first);
         af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     }
     return true;
@@ -7944,6 +8058,7 @@ bool NemoChonkEngine::run_mtp_chain_flash_graph(
                         (long_ctx ? 1ULL : 0ULL);
         auto it = mtp_draft_graphs_.find(mkey);
         if (it == mtp_draft_graphs_.end()) {
+            graph_cache_make_room(1);
             ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
             cudaGraph_t graph = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
@@ -7959,6 +8074,7 @@ bool NemoChonkEngine::run_mtp_chain_flash_graph(
                 std::fflush(stdout);
             }
         }
+        graph_lru_.touch(nc::GK_MTP_DRAFT, it->first);
         af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     }
     return true;
@@ -8190,6 +8306,7 @@ bool NemoChonkEngine::run_trunk_verify_flash_graph(
                         (long_ctx ? 1ULL : 0ULL);
         auto it = trunk_graphs_.find(gkey);
         if (it == trunk_graphs_.end()) {
+            graph_cache_make_room(1);
             ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
             cudaGraph_t graph = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
@@ -8205,6 +8322,7 @@ bool NemoChonkEngine::run_trunk_verify_flash_graph(
                 std::fflush(stdout);
             }
         }
+        graph_lru_.touch(nc::GK_TRUNK, it->first);
         af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     }
 
@@ -8760,7 +8878,13 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
     }
 
     auto it = fused_spec_graphs_.find(fkey);
-    if (it == fused_spec_graphs_.end()) {
+    if (it == fused_spec_graphs_.end() || (split_trunk && fused_spec_trunk_graphs_.find(fkey) == fused_spec_trunk_graphs_.end())) {
+        if (it != fused_spec_graphs_.end()) {
+            if (it->second) NC_CUDA_CHECK(cudaGraphExecDestroy(it->second));
+            fused_spec_graphs_.erase(it);
+            graph_lru_.forget(nc::GK_FUSED, fkey);
+        }
+        graph_cache_make_room(split_trunk ? static_cast<size_t>(max_k_g + 1) : 1);
         ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
         const LinearWeight& head = weights_.lm_head;
         const int cols_local = head.N;
@@ -9083,6 +9207,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
         }
     }
 
+    graph_lru_.touch(nc::GK_FUSED, it->first);
     af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     if (dump_mtp_h && s_dump_fp != nullptr && s_dump_rows < env_dump_mtp_h_max) s_dump_armed = true;
     if (split_trunk) {
@@ -9091,6 +9216,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
                                       sizeof(int32_t), cudaMemcpyDeviceToHost, main_stream_));
         NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
         const auto& tvec = fused_spec_trunk_graphs_.at(fkey);
+        graph_lru_.touch(nc::GK_FUSED_TRUNK, fkey);
         const int br = std::max(0, std::min(static_cast<int>(tvec.size()) - 1, scratch_.h_pin_chosen_k[0] - 1));
         af_launch_graph(tvec[br]); // [AF:RDMA_ORDER] [/AF]
     }
@@ -9909,6 +10035,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     // [/AF]
     auto it = fused_spec_graphs_.find(fkey);
     if (it == fused_spec_graphs_.end()) {
+        graph_cache_make_room(split_trunk ? static_cast<size_t>(2 * B + 2) : 1);
         ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
         const int dim = cfg.dim;
 
@@ -10165,10 +10292,14 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
         if (split_trunk && pr >= af_r0 && pr <= 4 * B) {
             cudaGraphExec_t& ex = fused_spec_trunk_graphs_.at(af_tkey)[af_canon ? pr : (pr - af_r0)];
             if (ex == nullptr) {
+                graph_cache_make_room(1);
+                fused_spec_trunk_graphs_.try_emplace(af_tkey, static_cast<size_t>(af_canon ? 33 : (af_rows_max - af_r0 + 1)), nullptr);
+                cudaGraphExec_t& ex2 = fused_spec_trunk_graphs_.at(af_tkey)[af_canon ? pr : (pr - af_r0)];
                 cudaGraph_t g_tv = capture_trunk_verify_multi(pr);
-                instantiate_fitq2_tp4_trunk_graph(g_tv, pr, &ex);
+                instantiate_fitq2_tp4_trunk_graph(g_tv, pr, &ex2);
                 NC_CUDA_CHECK(cudaGraphDestroy(g_tv));
             }
+            graph_lru_.touch(nc::GK_FUSED_TRUNK, af_tkey);
         }
         NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
         return true;
@@ -10177,6 +10308,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     // [AF:AF_MULTI_COPY6] No d=0 child to reset the trace on a copy-only graph.
     if (af_cycle_.gpu && !wave.count) afcycle::wave_start(af_cycle_.gpu, 0, 0, main_stream_);
     // [/AF]
+    graph_lru_.touch(nc::GK_FUSED, it->first);
     af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
     if (split_trunk) {
         if (af_cycle_.gpu) afcycle::mark(&af_cycle_.gpu->t[afcycle::DRAFT_END], main_stream_); // [AF:AF_CYCLE_TRACE] [/AF]
@@ -10192,12 +10324,15 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
             std::abort();
         }
         // [/AF]
-        auto& tvec = fused_spec_trunk_graphs_.at(af_tkey);         // [AF:AF_MULTI]
         const int af_base = af_canon ? 0 : af_r0;                  // [AF:AF_MULTI] rows of graph 0
-        const int br = std::max(0, std::min(static_cast<int>(tvec.size()) - 1, R - af_base));
-        if (tvec[br] == nullptr) {
+        auto& tvec0 = fused_spec_trunk_graphs_.at(af_tkey);        // [AF:AF_MULTI]
+        const int br = std::max(0, std::min(static_cast<int>(tvec0.size()) - 1, R - af_base));
+        if (tvec0[br] == nullptr) {
+            graph_cache_make_room(1);
+            fused_spec_trunk_graphs_.try_emplace(af_tkey, static_cast<size_t>(af_canon ? 33 : (af_rows_max - af_r0 + 1)), nullptr);
+            auto& tvec1 = fused_spec_trunk_graphs_.at(af_tkey);
             cudaGraph_t g_tv = capture_trunk_verify_multi(af_base + br);
-            instantiate_fitq2_tp4_trunk_graph(g_tv, af_base + br, &tvec[br]);
+            instantiate_fitq2_tp4_trunk_graph(g_tv, af_base + br, &tvec1[br]);
             NC_CUDA_CHECK(cudaGraphDestroy(g_tv));
             if (tp_.is_master()) {
                 std::printf("[graph] Lazily captured 4-rank MULTI-LANE STATIC TRUNK+VERIFY (B=%d, R=%d, long=%d)\n",
@@ -10205,7 +10340,8 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                 std::fflush(stdout);
             }
         }
-        af_launch_graph(tvec[br]); // [AF:RDMA_ORDER] [/AF]
+        graph_lru_.touch(nc::GK_FUSED_TRUNK, af_tkey);
+        af_launch_graph(fused_spec_trunk_graphs_.at(af_tkey)[br]); // [AF:RDMA_ORDER] [/AF]
     }
     return true;
 }
@@ -10514,6 +10650,7 @@ void NemoChonkEngine::forward_trunk_lanes(
                             (long_ctx ? 1ULL : 0ULL);
             auto it = trunk_graphs_.find(gkey);
             if (it == trunk_graphs_.end()) {
+                graph_cache_make_room(1);
                 ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
                 cudaGraph_t graph = nullptr;
                 NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
@@ -10526,6 +10663,7 @@ void NemoChonkEngine::forward_trunk_lanes(
                 NC_CUDA_CHECK(cudaGraphDestroy(graph));
                 it = trunk_graphs_.emplace(gkey, exec).first;
             }
+            graph_lru_.touch(nc::GK_TRUNK, it->first);
             af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
         }
 
@@ -10549,6 +10687,7 @@ void NemoChonkEngine::forward_trunk_lanes(
         hdr.a  = num_lanes;
         hdr.b  = total_rows;
         hdr.c  = record_spec_snapshots ? 1 : 0;
+        hdr.d  = allow_graph ? 1 : 0; // issue #97: workers must take the same graph/fallback path as rank 0
         hdr.payload_bytes = static_cast<uint32_t>(wlanes.size() * sizeof(TpLaneWire));
         if (!tp_.send_cmd(hdr, wlanes.data())) {
             std::fprintf(stderr, "[tp] Fatal: send_cmd(FORWARD_TRUNK_LANES) failed.\n");
@@ -10619,6 +10758,7 @@ void NemoChonkEngine::forward_trunk_lanes(
                             (long_ctx ? 0x81ULL : 0x80ULL);
             auto it = trunk_graphs_.find(gkey);
             if (it == trunk_graphs_.end()) {
+                graph_cache_make_room(1);
                 ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
                 cudaGraph_t graph = nullptr;
                 NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
@@ -10634,6 +10774,7 @@ void NemoChonkEngine::forward_trunk_lanes(
                     std::fflush(stdout);
                 }
             }
+            graph_lru_.touch(nc::GK_TRUNK, it->first);
             af_launch_graph(it->second); // [AF:RDMA_ORDER] [/AF]
         }
 
@@ -11435,6 +11576,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
                         static_cast<uint64_t>(total_rows);
         auto cit = mtp_cache_only_graphs_.find(ckey);
         if (cit == mtp_cache_only_graphs_.end()) {
+            graph_cache_make_room(1);
             ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
             cudaGraph_t graph = nullptr;
             NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
@@ -11445,6 +11587,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
             NC_CUDA_CHECK(cudaGraphDestroy(graph));
             cit = mtp_cache_only_graphs_.emplace(ckey, exec).first;
         }
+        graph_lru_.touch(nc::GK_MTP_CACHE, cit->first);
         af_launch_graph(cit->second); // [AF:RDMA_ORDER] [/AF]
         return;
     }
@@ -12792,6 +12935,7 @@ EngineMetricsSnapshot NemoChonkEngine::metrics_snapshot() const {
     m.prefix_cache_queries    = prefix_cache_queries_.load(std::memory_order_relaxed);
     m.mtp_drafted_total       = mtp_drafted_total_.load(std::memory_order_relaxed);
     m.mtp_accepted_total      = mtp_accepted_total_.load(std::memory_order_relaxed);
+    m.copy_draft_proposed     = copy_draft_proposed_total_.load(std::memory_order_relaxed);
     m.copy_draft_accepted     = copy_draft_accepted_total_.load(std::memory_order_relaxed);
     m.gpu_prefill_us_total    = gpu_prefill_us_total_.load(std::memory_order_relaxed);
     for (int i = 0; i < GPU_DECODE_BUCKETS; ++i) {
@@ -16587,6 +16731,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                     (long_ctx_mtp ? 1ULL : 0ULL);
                     auto mit = mtp_draft_graphs_.find(mkey);
                     if (mit == mtp_draft_graphs_.end()) {
+                        graph_cache_make_room(1);
                         ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
                         cudaGraph_t graph = nullptr;
                         NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
@@ -16618,6 +16763,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         NC_CUDA_CHECK(cudaGraphDestroy(graph));
                         mit = mtp_draft_graphs_.emplace(mkey, exec).first;
                     }
+                    graph_lru_.touch(nc::GK_MTP_DRAFT, mit->first);
                     af_launch_graph(mit->second); // [AF:RDMA_ORDER] [/AF]
                 } else {
                     bool all_greedy_d = true;
@@ -16879,6 +17025,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             (env_block_verify ? 1ULL : 0ULL);
             auto eit = ext_trunk_graphs_.find(ekey);
             if (eit == ext_trunk_graphs_.end()) {
+                graph_cache_make_room(1);
                 ScopedCaptureTimer graph_capture_timer(graph_capture_us_total_, graph_capture_count_total_);
                 cudaGraph_t graph = nullptr;
                 NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
@@ -16901,6 +17048,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 NC_CUDA_CHECK(cudaGraphDestroy(graph));
                 eit = ext_trunk_graphs_.emplace(ekey, exec).first;
             }
+            graph_lru_.touch(nc::GK_EXT_TRUNK, eit->first);
             af_launch_graph(eit->second); // [AF:RDMA_ORDER] [/AF]
             for (int l = 0; l < B; ++l) {
                 auto& st = slots_[verify_lanes[l].slot_id];
@@ -17325,6 +17473,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     const int cbk = (copy_match_lens[b] <= 3) ? 0 : ((copy_match_lens[b] == 4) ? 1 : ((copy_match_lens[b] == 5) ? 2 : 3));
                     sess.stats.copy_len_prop[cbk] += k;
                     sess.stats.copy_len_acc[cbk]  += accepted;
+                    copy_draft_proposed_total_.fetch_add(static_cast<uint64_t>(k), std::memory_order_relaxed);
                     copy_draft_accepted_total_.fetch_add(static_cast<uint64_t>(accepted), std::memory_order_relaxed);
                     if (env_hier_copy && copy_match_lens[b] >= 4) {
                         // Independent cooldown for high-confidence >=4-gram matches
@@ -17363,6 +17512,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     const int cbk = (copy_match_lens[b] <= 3) ? 0 : ((copy_match_lens[b] == 4) ? 1 : ((copy_match_lens[b] == 5) ? 2 : 3));
                     sess.stats.copy_len_prop[cbk] += cp_k;
                     sess.stats.copy_len_acc[cbk]  += cp_acc;
+                    copy_draft_proposed_total_.fetch_add(static_cast<uint64_t>(cp_k), std::memory_order_relaxed);
                     copy_draft_accepted_total_.fetch_add(static_cast<uint64_t>(cp_acc), std::memory_order_relaxed);
                     int trials = std::min(g, mtp_acc + 1);
                     if (trials > 0) {
@@ -17836,7 +17986,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                     lanes[l] = SpecLane{wl[l].slot_id, wl[l].row0, wl[l].rows, wl[l].start_pos};
                 }
                 forward_trunk_lanes(scratch_.d_tokens, lanes.data(), num_lanes, total_rows,
-                                    rec_spec, scratch_.final_hidden, tp4_trunk_graph_enabled_);
+                                    rec_spec, scratch_.final_hidden, hdr.d != 0);
                 break;
             }
             case TpOp::FORWARD_MTP_LAYER: {

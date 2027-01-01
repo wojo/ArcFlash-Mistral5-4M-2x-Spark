@@ -203,6 +203,38 @@ class ConversationsTest(unittest.TestCase):
         self.post(self.ok, messages=[USER], reasoning_effort="low", chat_template_kwargs={"reasoning_effort": "max"})
         self.assertIn('"reasoning_effort": "low"', self.prompt())
 
+    def test_response_format_in_model_settings(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "ticket": {"type": "string"},
+                "answer": {"type": "array", "items": {"type": "integer"}},
+            },
+            "required": ["ticket", "answer"],
+            "additionalProperties": False,
+        }
+        status, payload, _ = self.post(
+            self.ids('[THINK]plan[/THINK]{"ticket":"T1","answer":[1,2]}</s>'),
+            messages=[USER],
+            response_format={"type": "json_schema", "json_schema": {"name": "ticket_reply", "strict": True, "schema": schema}},
+        )
+        self.assertEqual(status, 200, payload[:200])
+        self.assertIn('"json_schema"', self.prompt())
+        self.assertIn('"ticket"', self.prompt())
+        self.assertIn('"reasoning_effort": "high"', self.prompt())
+        self.assertEqual(json.loads(self.engine.requests[-1]["json_schema"]), schema)
+        msg = json.loads(payload)["choices"][0]["message"]
+        self.assertEqual(msg["reasoning"], "plan")
+        self.assertEqual(json.loads(msg["content"]), {"ticket": "T1", "answer": [1, 2]})
+
+        status, _, _ = self.post(self.ids('{"ok":true}</s>'), messages=[USER], response_format={"type": "json_object"})
+        self.assertEqual(status, 200)
+        self.assertIn('"json_schema"', self.prompt())
+
+        status, _, _ = self.post(self.ok, messages=[USER], response_format={"type": "text"})
+        self.assertEqual(status, 200)
+        self.assertNotIn('"json_schema"', self.prompt())
+
     def test_tool_call_cut_off_by_max_tokens_reports_length(self):
         cut = self.ids('[THINK]x[/THINK][TOOL_CALLS]write[ARGS]{"path": "a.py", "body": "print(')
         whole = self.ids('[THINK]x[/THINK][TOOL_CALLS]f[ARGS]{"a": 1}</s>')

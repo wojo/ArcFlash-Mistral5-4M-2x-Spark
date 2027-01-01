@@ -185,9 +185,196 @@ static void test_real_tekken_if_present() {
                 nonempty, 261144, load_ms, step_ms, allowed, free_ms);
 }
 
+static void test_think_open_once() {
+    constexpr int EOS = 2, THINK = 4, END_THINK = 5;
+    nc::JsonVocab v;
+    v.init_synthetic(
+        {"{", "}", "[", "]", ":", ",", "\"", "ticket", "answer", "1", "2", "x", " ", "\n", "bad"},
+        6, EOS);
+    auto tok = [&](const std::string& p) {
+        for (int i = v.num_special; i < v.vocab_size; ++i)
+            if (v.tok_bytes[i] == p) return i;
+        std::abort();
+    };
+    const char* schema = R"({
+      "type": "object",
+      "properties": {
+        "ticket": { "type": "string" },
+        "answer": { "type": "array", "items": { "type": "integer" } }
+      },
+      "required": ["ticket", "answer"],
+      "additionalProperties": false
+    })";
+
+    // Thinking ON: [THINK] is allowed on token 0, thinking runs unconstrained until [/THINK],
+    // and [THINK] cannot be reopened afterward.
+    {
+        nc::JsonConstraint jc;
+        assert(jc.init(schema, false, END_THINK, EOS, THINK));
+        std::vector<uint32_t> bits;
+        jc.fill_allowed_bitset(v, bits);
+        assert(bit_is_set(bits, THINK));
+        assert(bit_is_set(bits, tok("{")));
+        assert(!bit_is_set(bits, tok("bad")));
+        assert(!bit_is_set(bits, EOS));
+
+        assert(jc.advance(v, THINK));
+        assert(!jc.constraining());
+        jc.fill_allowed_bitset(v, bits);
+        assert(bit_is_set(bits, tok("bad")));
+        assert(jc.advance(v, tok("bad")));
+        for (int i = 0; i < 6; ++i) assert(jc.advance(v, tok("\n"))); // whitespace inside [THINK] is unconstrained
+        assert(jc.advance(v, END_THINK));
+        assert(jc.constraining());
+
+        jc.fill_allowed_bitset(v, bits);
+        assert(!bit_is_set(bits, THINK));
+        assert(bit_is_set(bits, tok("{")));
+        assert(bit_is_set(bits, tok("\n")));
+        assert(!bit_is_set(bits, tok("bad")));
+
+        // Leading whitespace after [/THINK] is still bounded (4 bytes max, then '{' forced).
+        for (int i = 0; i < 4; ++i) assert(jc.advance(v, tok("\n")));
+        jc.fill_allowed_bitset(v, bits);
+        assert(!bit_is_set(bits, tok("\n")));
+        assert(!bit_is_set(bits, tok(" ")));
+        assert(bit_is_set(bits, tok("{")));
+
+        check_sequence(jc, v, {
+            tok("{"),
+            tok("\""), tok("ticket"), tok("\""), tok(":"), tok("\""), tok("x"), tok("\""), tok(","),
+            tok("\""), tok("answer"), tok("\""), tok(":"), tok("["), tok("1"), tok(","), tok("2"), tok("]"),
+            tok("}")
+        }, true);
+    }
+
+    // Thinking ON, but the model starts JSON directly on token 0: [THINK] cannot open mid-JSON.
+    {
+        nc::JsonConstraint jc;
+        assert(jc.init(schema, false, END_THINK, EOS, THINK));
+        assert(jc.advance(v, tok("{")));
+        std::vector<uint32_t> bits;
+        jc.fill_allowed_bitset(v, bits);
+        assert(!bit_is_set(bits, THINK));
+        assert(bit_is_set(bits, tok("\"")));
+    }
+
+    // Thinking OFF (think_open_id=-1): [THINK] is forbidden even on token 0.
+    {
+        nc::JsonConstraint jc;
+        assert(jc.init(schema, false, END_THINK, EOS, -1));
+        std::vector<uint32_t> bits;
+        jc.fill_allowed_bitset(v, bits);
+        assert(!bit_is_set(bits, THINK));
+        assert(bit_is_set(bits, tok("{")));
+    }
+
+    // Continued reply inside an open think block: unconstrained until [/THINK], then [THINK] forbidden.
+    {
+        nc::JsonConstraint jc;
+        assert(jc.init(schema, true, END_THINK, EOS, THINK));
+        assert(!jc.constraining());
+        assert(jc.advance(v, tok("bad")));
+        assert(jc.advance(v, END_THINK));
+        assert(jc.constraining());
+        std::vector<uint32_t> bits;
+        jc.fill_allowed_bitset(v, bits);
+        assert(!bit_is_set(bits, THINK));
+        assert(bit_is_set(bits, tok("{")));
+    }
+
+    // Daemon helper: allow [THINK] on token 0 only when thinking is enabled and not already closed.
+    assert(nc::json_constraint_think_open_id({1, 3, 42, 4}, {34, 35}, false) == 34);
+    assert(nc::json_constraint_think_open_id({1, 3, 42, 4, 34, 35}, {34, 35}, false) == -1);
+    assert(nc::json_constraint_think_open_id({1, 3, 42, 4, 34, 100}, {34, 35}, true) == -1);
+    assert(nc::json_constraint_think_open_id({}, {34, 35}, false) == -1);
+    assert(nc::json_constraint_think_open_id({1, 3, 42, 4}, {}, false) == -1);
+    assert(nc::json_constraint_think_open_id({1, 3, 42, 4}, {34}, false) == -1);
+    assert(nc::json_constraint_think_open_id({1, 3, 42, 4}, {-1, 35}, false) == -1);
+    assert(nc::json_constraint_think_open_id({1, 3, 42, 4}, {34, 34}, false) == -1);
+}
+
+static void test_whitespace_cap() {
+    nc::JsonVocab v;
+    v.init_synthetic(
+        {"{", "}", ":", ",", "\"", "a", "b", "1", " ", "\n", "\r", "\r\n", "        ", "}\n", "}\n\n\n\n\n"},
+        4, 2);
+    auto tok = [&](const std::string& p) {
+        for (int i = v.num_special; i < v.vocab_size; ++i)
+            if (v.tok_bytes[i] == p) return i;
+        std::abort();
+    };
+    const char* schema = R"({
+      "type": "object",
+      "properties": { "a": { "type": "integer" }, "b": { "type": "string" } },
+      "required": ["a", "b"],
+      "additionalProperties": false
+    })";
+
+    nc::JsonConstraint jc;
+    assert(jc.init(schema, false, 3, 2));
+    std::vector<uint32_t> bits;
+
+    // Leading whitespace before root '{' is capped at 4 bytes (multi-space token >4 bytes rejected immediately).
+    jc.fill_allowed_bitset(v, bits);
+    assert(bit_is_set(bits, tok(" ")));
+    assert(bit_is_set(bits, tok("\r\n")));
+    assert(!bit_is_set(bits, tok("        ")));
+    assert(jc.advance(v, tok(" ")));
+    assert(jc.advance(v, tok("\r")));
+    assert(jc.advance(v, tok("\n")));
+    assert(jc.advance(v, tok(" ")));
+    jc.fill_allowed_bitset(v, bits);
+    assert(!bit_is_set(bits, tok(" ")));
+    assert(!bit_is_set(bits, tok("\n")));
+    assert(!bit_is_set(bits, tok("\r")));
+    assert(!bit_is_set(bits, tok("\r\n")));
+    assert(bit_is_set(bits, tok("{")));
+
+    // Inter-token structural whitespace inside JSON is capped at 32 bytes (enough for pretty indentation).
+    assert(jc.advance(v, tok("{")));
+    for (int i = 0; i < 4; ++i) {
+        jc.fill_allowed_bitset(v, bits);
+        assert(bit_is_set(bits, tok("        ")));
+        assert(jc.advance(v, tok("        ")));
+    }
+    jc.fill_allowed_bitset(v, bits);
+    assert(!bit_is_set(bits, tok(" ")));
+    assert(!bit_is_set(bits, tok("\n")));
+    assert(!bit_is_set(bits, tok("        ")));
+    assert(bit_is_set(bits, tok("\"")));
+
+    // Non-whitespace structural tokens reset the whitespace counter.
+    check_sequence(jc, v, {tok("\""), tok("a"), tok("\""), tok(":")}, false);
+    jc.fill_allowed_bitset(v, bits);
+    assert(bit_is_set(bits, tok(" ")));
+    assert(bit_is_set(bits, tok("        ")));
+
+    // Whitespace inside JSON string values remains unbounded (>32 bytes allowed).
+    check_sequence(jc, v, {tok(" "), tok("1"), tok(","), tok("\""), tok("b"), tok("\""), tok(":"), tok("\"")}, false);
+    for (int i = 0; i < 6; ++i) {
+        jc.fill_allowed_bitset(v, bits);
+        assert(bit_is_set(bits, tok("        ")));
+        assert(jc.advance(v, tok("        ")));
+    }
+    assert(jc.advance(v, tok("\"")));
+
+    // Closing token with short trailing whitespace is allowed; excessive trailing whitespace is rejected.
+    jc.fill_allowed_bitset(v, bits);
+    assert(bit_is_set(bits, tok("}\n")));
+    assert(!bit_is_set(bits, tok("}\n\n\n\n\n")));
+    assert(jc.advance(v, tok("}\n")));
+    jc.fill_allowed_bitset(v, bits);
+    assert(bit_is_set(bits, v.eos_id));
+    assert(!bit_is_set(bits, tok(" ")));
+    assert(!bit_is_set(bits, tok("\n")));
+}
+
 int main() {
     test_json_object_synthetic();
     test_json_schema_synthetic();
+    test_think_open_once();
+    test_whitespace_cap();
     test_real_tekken_if_present();
     std::printf("test_json_constraint: ALL PASSED\n");
     return 0;

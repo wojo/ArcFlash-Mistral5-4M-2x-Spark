@@ -79,6 +79,14 @@ class MetricsAccountingTest(unittest.TestCase):
         self.assertEqual(self.sample_value(lines, "nemochonk_graph_capture_total"), "7")
         self.assertIn("# TYPE nemochonk_graph_capture_total counter", lines)
 
+    def test_copy_draft_proposed_counter(self):
+        lines_default = self.format_metrics({})
+        self.assertEqual(self.sample_value(lines_default, "nemochonk_copy_draft_proposed_total"), "0")
+        lines = self.format_metrics({"copy_draft_proposed_total": 42, "copy_draft_accepted_total": 19})
+        self.assertEqual(self.sample_value(lines, "nemochonk_copy_draft_proposed_total"), "42")
+        self.assertEqual(self.sample_value(lines, "nemochonk_copy_draft_accepted_total"), "19")
+        self.assertIn("# TYPE nemochonk_copy_draft_proposed_total counter", lines)
+
     def test_malformed_values_default_to_zero(self):
         for bad in (None, "bad", True, -5, float("inf"), float("nan")):
             with self.subTest(bad=bad):

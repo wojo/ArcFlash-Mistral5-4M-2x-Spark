@@ -592,16 +592,25 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
         close(srv);
         std::exit(EXIT_FAILURE);
     }
-    // [AF:AF_KV_ATTIC] When rank 0 runs as root to authenticate with spark-attic, hand socket ownership to the host user.
-    if (geteuid() == 0) {
+    // [AF:AF_KV_ATTIC] When rank 0 runs as root to authenticate with spark-attic, hand socket/ring ownership to the host user.
+    auto give_to_host_owner = [&](const char* path, bool set_mode) {
+        if (geteuid() != 0) return;
         if (const char* owner = std::getenv("NC_IPC_OWNER")) {
             unsigned long uid = 0, gid = 0;
             if (std::sscanf(owner, "%lu:%lu", &uid, &gid) == 2) {
-                if (chown(sock_path.c_str(), static_cast<uid_t>(uid), static_cast<gid_t>(gid)) != 0) {}
-                if (chmod(sock_path.c_str(), 0600) != 0) {}
+                if (chown(path, static_cast<uid_t>(uid), static_cast<gid_t>(gid)) != 0) {}
+                if (set_mode && chmod(path, 0600) != 0) {}
+                return;
             }
         }
-    }
+        const size_t cut = sock_path.rfind('/');
+        const std::string dir = (cut == std::string::npos) ? "." : (cut == 0 ? "/" : sock_path.substr(0, cut));
+        struct stat st{};
+        if (stat(dir.c_str(), &st) != 0 || chown(path, st.st_uid, st.st_gid) != 0) {
+            std::fprintf(stderr, "[engine] chown %s: %s\n", path, std::strerror(errno));
+        }
+    };
+    give_to_host_owner(sock_path.c_str(), true);
     // [/AF]
     if (listen(srv, 256) != 0) {
         std::perror("listen");
@@ -611,6 +620,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
     char shm_name[128] = {};
     nc_shm_ring_name_from_sock(sock_path.c_str(), shm_name, sizeof(shm_name));
     nc_shm_ring_t* shm_ring = nc_shm_ring_create(shm_name);
+    if (shm_ring) give_to_host_owner((std::string("/dev/shm") + shm_name).c_str(), false);
     std::printf("[daemon] Listening on Unix socket: %s (max_slots=%d concurrent sessions, shm_ring=%s)\n",
                 sock_path.c_str(), engine.max_slots(), shm_ring ? shm_name : "disabled");
     std::fflush(stdout);
@@ -693,6 +703,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                        << ",\"prefix_cache_queries\":" << m.prefix_cache_queries
                        << ",\"mtp_drafted_total\":" << m.mtp_drafted_total
                        << ",\"mtp_accepted_total\":" << m.mtp_accepted_total
+                       << ",\"copy_draft_proposed_total\":" << m.copy_draft_proposed
                        << ",\"copy_draft_accepted_total\":" << m.copy_draft_accepted
                        << ",\"gpu_prefill_us_total\":" << m.gpu_prefill_us_total
                        << ",\"gpu_decode_us_by_b\":[";
@@ -769,8 +780,11 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                 if (req.find("\"json_schema\"") != std::string::npos) {
                     std::string schema_str;
                     const int think_close_id = (think_ids.size() == 2) ? think_ids[1] : -1;
+                    const int think_open_id =
+                        nc::json_constraint_think_open_id(creq.prompt_ids, think_ids, in_think_req);
                     if (!extract_json_escaped_str(req, "json_schema", schema_str) ||
-                        !creq.json_constraint.init(schema_str, in_think_req && think_close_id >= 0, think_close_id, 2)) {
+                        !creq.json_constraint.init(schema_str, in_think_req && think_close_id >= 0, think_close_id, 2,
+                                                   think_open_id)) {
                         send_all(cli, "{\"error\":\"invalid or unsupported json_schema\"}\n");
                         close(cli);
                         return;

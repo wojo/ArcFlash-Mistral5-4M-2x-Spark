@@ -33,6 +33,9 @@ af_build_cmds() {
     # spark-attic's socket and key are root-owned; mount read-only and hand socket/shm ownership back to the invoking user.
     # Pass NC_IPC_OWNER to both ranks so AF_PAIR_CHECK=1 sees identical NC_* environments.
     attic=(-v /run/spark-attic:/run/spark-attic:ro -v /etc/spark-attic/key:/etc/spark-attic/key:ro)
+    if [[ "$(af_json "$af_plan" 'print(d["passthrough"].get("NC_SPARK_ATTIC", {}).get("value", ""))' 2>/dev/null || true)" == 1 ]]; then
+      attic+=(-e SPARK_ATTIC_KEY_FILE=/etc/spark-attic/key)
+    fi
     r0_user=(-e "NC_IPC_OWNER=$(id -u):$(id -g)")
     r1_user=(-e "NC_IPC_OWNER=$(id -u):$(id -g)")
   fi
@@ -81,7 +84,9 @@ af_sessions_on() {
 af_attic_on() {
   local v
   v="$(af_py "$af_dir/lib/af_config.py" get --plan "$af_plan" AF_KV_ATTIC 2>/dev/null || true)"
-  [[ -n "$v" && "$v" != 0 ]]
+  [[ -n "$v" && "$v" != 0 ]] && return 0
+  v="$(af_json "$af_plan" 'print(d["passthrough"].get("NC_SPARK_ATTIC", {}).get("value", ""))' 2>/dev/null || true)"
+  [[ "$v" == 1 ]]
 }
 
 # The three commands as they would be typed. API keys are never part of them.

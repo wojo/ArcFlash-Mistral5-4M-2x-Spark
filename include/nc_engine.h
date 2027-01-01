@@ -24,7 +24,9 @@
 #include "af_seq_trunk.h"   // [AF:SEQ_TRUNK] [/AF]
 #include "af_mem.h"           // [AF:MEM]
 #include "af_scratch_arena.h" // [/AF]
+#include "nc_attic.h"
 #include "nc_config.h"
+#include "nc_graph_lru.h"
 #include "nc_json_constraint.h"
 #include "nc_kernels.cuh"
 #include "nc_think_budget.h"
@@ -92,6 +94,7 @@ struct EngineMetricsSnapshot {
     uint64_t prefix_cache_queries    = 0;
     uint64_t mtp_drafted_total       = 0;
     uint64_t mtp_accepted_total      = 0;
+    uint64_t copy_draft_proposed     = 0;
     uint64_t copy_draft_accepted     = 0;
     uint64_t gpu_prefill_us_total    = 0;
     uint64_t gpu_decode_us_by_b[GPU_DECODE_BUCKETS] = {};
@@ -677,6 +680,7 @@ private:
     AfUploadRing af_ring_; // [AF:ORDERED_UPLOAD] used by the thread that issues the GPU work [/AF]
     KvsState kvs_; // [AF:AF_KV_SPLIT] [/AF]
     std::vector<PrefixCheckpoint> global_prefixes_;
+    AtticRange prefix_attic_; // display carveout holding global_prefixes_' buffers (NC_SPARK_ATTIC=1, when AF_KV_ATTIC=0)
     std::shared_ptr<AfSessionDisk> af_disk_; // [AF:SESSION_DISK] null with session files off [/AF]
     uint64_t af_prefix_epoch_ = 0; // [AF:ADMIT] counts changes of global_prefixes_ [/AF]
     uint64_t af_request_seq_  = 0; // [AF:ADMIT] guarded by queue_mu_ [/AF]
@@ -715,6 +719,7 @@ private:
     std::atomic<uint64_t> prefix_cache_queries_{0};
     std::atomic<uint64_t> mtp_drafted_total_{0};
     std::atomic<uint64_t> mtp_accepted_total_{0};
+    std::atomic<uint64_t> copy_draft_proposed_total_{0};
     std::atomic<uint64_t> copy_draft_accepted_total_{0};
     std::atomic<uint64_t> gpu_prefill_us_total_{0};
     std::atomic<uint64_t> gpu_decode_us_by_b_[GPU_DECODE_BUCKETS] = {};
@@ -791,6 +796,9 @@ private:
     std::unordered_map<uint64_t, cudaGraphExec_t> fused_spec_graphs_;
     std::unordered_map<uint64_t, std::vector<cudaGraphExec_t>> fused_spec_trunk_graphs_;
     std::unordered_map<uint64_t, cudaGraphExec_t> mtp_cache_only_graphs_;
+    nc::GraphLru graph_lru_;
+    uint64_t     graph_evictions_ = 0;
+    void graph_cache_make_room(size_t incoming);
 
     // Reusable device scratchpads (allocated once at init, zero dynamic malloc during inference!)
     struct Scratch {

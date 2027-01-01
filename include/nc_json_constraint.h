@@ -9,8 +9,11 @@
 //   maxLength, title, description, default, examples, $schema, $id, $comment.
 //
 // Thinking-aware: when initialized with in_think=true, all tokens are allowed
-// freely until think_close_id (e.g. [/THINK]) is emitted; afterwards, only
-// valid schema-conforming JSON bytes and trailing whitespace + eos_id are allowed.
+// freely until think_close_id (e.g. [/THINK]) is emitted; when initialized with
+// think_open_id >= 0 (thinking enabled on a fresh turn), think_open_id is also
+// allowed once on token 0 to open a free thinking block before [/THINK].
+// Afterwards, only valid schema-conforming JSON bytes (with bounded consecutive
+// structural whitespace) and eos_id are allowed.
 
 #include <algorithm>
 #include <array>
@@ -770,7 +773,8 @@ public:
 
     struct State {
         std::vector<Frame> st;
-        bool operator==(const State& o) const { return st == o.st; }
+        uint8_t ws_run = 0; // consecutive structural whitespace bytes in the current gap
+        bool operator==(const State& o) const { return ws_run == o.ws_run && st == o.st; }
     };
 
 private:
@@ -780,10 +784,13 @@ private:
     bool in_think_ = false;
     bool done_ = false;
     int think_close_id_ = -1;
+    int think_open_id_ = -1; // >= 0 only on token 0 when the reply may still open [THINK]
     int eos_id_ = 2;
 
     static constexpr int MAX_STATES = 96;
     static constexpr size_t MAX_STACK = 48;
+    static constexpr uint8_t MAX_ROOT_WS = 4;  // leading/trailing ws bytes around root JSON value
+    static constexpr uint8_t MAX_WS_RUN  = 32; // consecutive structural ws bytes between JSON tokens
 
     static bool is_ws(unsigned char c) {
         return c == ' ' || c == '\t' || c == '\n' || c == '\r';
@@ -830,8 +837,21 @@ private:
         out.push_back(std::move(s));
     }
 
+    void step_ws(const State& in, uint8_t limit, std::vector<State>& out) const {
+        if (in.ws_run >= limit) return;
+        State ns = in;
+        ns.ws_run += 1;
+        push_unique(out, std::move(ns));
+    }
+
+    void push_non_ws(std::vector<State>& out, State&& s) const {
+        s.ws_run = 0;
+        push_unique(out, std::move(s));
+    }
+
     // Close a completed value on top of stack and update parent frame
     static void finish_value(State& s) {
+        s.ws_run = 0;
         s.st.pop_back();
         if (s.st.empty()) return;
         Frame& p = s.st.back();
@@ -956,17 +976,21 @@ private:
     void step_one_state(const State& in, unsigned char c, std::vector<State>& out, int depth = 0) const {
         if (depth > 24 || out.size() >= MAX_STATES) return;
         if (in.st.empty()) {
-            // Root value completed: only trailing whitespace allowed
-            if (is_ws(c)) push_unique(out, State{in});
+            // Root value completed: only bounded trailing whitespace allowed within the closing token
+            if (is_ws(c)) step_ws(in, MAX_ROOT_WS, out);
             return;
         }
         const Frame& top = in.st.back();
         if (top.kind == F_VAL_START) {
-            if (is_ws(c)) { push_unique(out, State{in}); return; }
+            if (is_ws(c)) {
+                step_ws(in, in.st.size() == 1 ? MAX_ROOT_WS : MAX_WS_RUN, out);
+                return;
+            }
             const SchemaNode& n = nd(top.node);
             if (n.kind == SchemaNode::ALT) {
                 for (int alt : n.alts) {
                     State ns = in;
+                    ns.ws_run = 0;
                     ns.st.back().node = alt;
                     step_one_state(ns, c, out, depth + 1);
                 }
@@ -977,31 +1001,31 @@ private:
                     if (in.st.size() >= MAX_STACK) return;
                     State ns = in;
                     ns.st.back().kind = F_OBJ_FIRST;
-                    push_unique(out, std::move(ns));
+                    push_non_ws(out, std::move(ns));
                 } else if (c == '[') {
                     if (in.st.size() >= MAX_STACK) return;
                     State ns = in;
                     ns.st.back().kind = F_ARR_FIRST;
                     ns.st.back().pos = 0;
-                    push_unique(out, std::move(ns));
+                    push_non_ws(out, std::move(ns));
                 } else if (c == '"') {
                     State ns = in;
                     ns.st.back().kind = F_STR_BODY;
                     ns.st.back().sub = 0;
                     ns.st.back().pos = 0;
-                    push_unique(out, std::move(ns));
+                    push_non_ws(out, std::move(ns));
                 } else if (c == 't' || c == 'f' || c == 'n') {
                     State ns = in;
                     ns.st.back().kind = F_LIT;
                     ns.st.back().pos = 1;
                     ns.st.back().sub = (c == 't') ? 1 : ((c == 'f') ? 2 : 3); // builtin literal code
-                    push_unique(out, std::move(ns));
+                    push_non_ws(out, std::move(ns));
                 } else if (c == '-' || (c >= '0' && c <= '9')) {
                     State ns = in;
                     ns.st.back().kind = F_NUM;
                     ns.st.back().sub = 0;
                     ns.st.back().num_flags = 0; // any number
-                    if (step_num_byte(ns.st.back(), c, false)) push_unique(out, std::move(ns));
+                    if (step_num_byte(ns.st.back(), c, false)) push_non_ws(out, std::move(ns));
                 }
                 return;
             }
@@ -1009,38 +1033,38 @@ private:
                 if (in.st.size() >= MAX_STACK) return;
                 State ns = in;
                 ns.st.back().kind = F_OBJ_FIRST;
-                push_unique(out, std::move(ns));
+                push_non_ws(out, std::move(ns));
             } else if (n.kind == SchemaNode::ARR && c == '[') {
                 if (in.st.size() >= MAX_STACK) return;
                 State ns = in;
                 ns.st.back().kind = F_ARR_FIRST;
                 ns.st.back().pos = 0;
-                push_unique(out, std::move(ns));
+                push_non_ws(out, std::move(ns));
             } else if (n.kind == SchemaNode::STR && c == '"') {
                 State ns = in;
                 ns.st.back().kind = F_STR_BODY;
                 ns.st.back().sub = 0;
                 ns.st.back().pos = 0;
-                push_unique(out, std::move(ns));
+                push_non_ws(out, std::move(ns));
             } else if ((n.kind == SchemaNode::INT || n.kind == SchemaNode::NUM) &&
                        (c == '-' || (c >= '0' && c <= '9'))) {
                 State ns = in;
                 ns.st.back().kind = F_NUM;
                 ns.st.back().sub = 0;
                 ns.st.back().num_flags = (n.kind == SchemaNode::INT) ? 1 : 0;
-                if (step_num_byte(ns.st.back(), c, n.kind == SchemaNode::INT)) push_unique(out, std::move(ns));
+                if (step_num_byte(ns.st.back(), c, n.kind == SchemaNode::INT)) push_non_ws(out, std::move(ns));
             } else if (n.kind == SchemaNode::BOOL && (c == 't' || c == 'f')) {
                 State ns = in;
                 ns.st.back().kind = F_LIT;
                 ns.st.back().pos = 1;
                 ns.st.back().sub = (c == 't') ? 1 : 2;
-                push_unique(out, std::move(ns));
+                push_non_ws(out, std::move(ns));
             } else if (n.kind == SchemaNode::NUL && c == 'n') {
                 State ns = in;
                 ns.st.back().kind = F_LIT;
                 ns.st.back().pos = 1;
                 ns.st.back().sub = 3;
-                push_unique(out, std::move(ns));
+                push_non_ws(out, std::move(ns));
             } else if (n.kind == SchemaNode::LIT) {
                 if (!n.literal.empty() && static_cast<unsigned char>(n.literal[0]) == c) {
                     State ns = in;
@@ -1048,7 +1072,7 @@ private:
                     ns.st.back().sub = 0;
                     ns.st.back().pos = 1;
                     if (n.literal.size() == 1) finish_value(ns);
-                    push_unique(out, std::move(ns));
+                    push_non_ws(out, std::move(ns));
                 }
             }
             return;
@@ -1064,7 +1088,7 @@ private:
                 State ns = in;
                 ns.st.back().pos += 1;
                 if (ns.st.back().pos == static_cast<int>(llen)) finish_value(ns);
-                push_unique(out, std::move(ns));
+                push_non_ws(out, std::move(ns));
             }
             return;
         }
@@ -1074,14 +1098,14 @@ private:
             const SchemaNode* sn = (nd(top.node).kind == SchemaNode::STR) ? &nd(top.node) : nullptr;
             if (!step_str_char(ns.st.back(), c, closed, sn != nullptr, sn)) return;
             if (closed) finish_value(ns);
-            push_unique(out, std::move(ns));
+            push_non_ws(out, std::move(ns));
             return;
         }
         if (top.kind == F_NUM) {
             const bool is_int = (top.num_flags & 1) != 0;
             State ns = in;
             if (step_num_byte(ns.st.back(), c, is_int)) {
-                push_unique(out, std::move(ns));
+                push_non_ws(out, std::move(ns));
                 return;
             }
             if (num_can_end(top.sub)) {
@@ -1092,11 +1116,11 @@ private:
             return;
         }
         if (top.kind == F_OBJ_FIRST) {
-            if (is_ws(c)) { push_unique(out, State{in}); return; }
+            if (is_ws(c)) { step_ws(in, MAX_WS_RUN, out); return; }
             if (c == '}' && all_req_met(top)) {
                 State ns = in;
                 finish_value(ns);
-                push_unique(out, std::move(ns));
+                push_non_ws(out, std::move(ns));
             } else if (c == '"') {
                 const auto& n = nd(top.node);
                 bool has_unseen_prop = false;
@@ -1109,20 +1133,20 @@ private:
                     ns.st.back().sub = 0;
                     ns.st.back().pos = 0;
                     ns.st.back().key_buf.clear();
-                    push_unique(out, std::move(ns));
+                    push_non_ws(out, std::move(ns));
                 }
             }
             return;
         }
         if (top.kind == F_OBJ_KEY_START) {
-            if (is_ws(c)) { push_unique(out, State{in}); return; }
+            if (is_ws(c)) { step_ws(in, MAX_WS_RUN, out); return; }
             if (c == '"') {
                 State ns = in;
                 ns.st.back().kind = F_OBJ_KEY_BODY;
                 ns.st.back().sub = 0;
                 ns.st.back().pos = 0;
                 ns.st.back().key_buf.clear();
-                push_unique(out, std::move(ns));
+                push_non_ws(out, std::move(ns));
             }
             return;
         }
@@ -1137,7 +1161,7 @@ private:
                     ns.st.back().child_node = nd(top.node).props[pi].second;
                     ns.st.back().kind = F_OBJ_COLON;
                     ns.st.back().key_buf.clear();
-                    push_unique(out, std::move(ns));
+                    push_non_ws(out, std::move(ns));
                 } else {
                     const auto& n = nd(top.node);
                     bool already_prop = false;
@@ -1148,7 +1172,7 @@ private:
                         ns.st.back().child_node = (n.additional_schema >= 0) ? n.additional_schema : -1;
                         ns.st.back().kind = F_OBJ_COLON;
                         ns.st.back().key_buf.clear();
-                        push_unique(out, std::move(ns));
+                        push_non_ws(out, std::move(ns));
                     }
                 }
             } else {
@@ -1182,12 +1206,12 @@ private:
                     }
                     if (!need_esc) return;
                 }
-                push_unique(out, std::move(ns));
+                push_non_ws(out, std::move(ns));
             }
             return;
         }
         if (top.kind == F_OBJ_COLON) {
-            if (is_ws(c)) { push_unique(out, State{in}); return; }
+            if (is_ws(c)) { step_ws(in, MAX_WS_RUN, out); return; }
             if (c == ':') {
                 State ns = in;
                 int vnode = top.child_node;
@@ -1202,16 +1226,16 @@ private:
                 vf.kind = F_VAL_START;
                 vf.node = vnode;
                 ns.st.push_back(std::move(vf));
-                push_unique(out, std::move(ns));
+                push_non_ws(out, std::move(ns));
             }
             return;
         }
         if (top.kind == F_OBJ_NEXT) {
-            if (is_ws(c)) { push_unique(out, State{in}); return; }
+            if (is_ws(c)) { step_ws(in, MAX_WS_RUN, out); return; }
             if (c == '}' && all_req_met(top)) {
                 State ns = in;
                 finish_value(ns);
-                push_unique(out, std::move(ns));
+                push_non_ws(out, std::move(ns));
             } else if (c == ',') {
                 const auto& n = nd(top.node);
                 bool more = n.additional_allowed;
@@ -1223,18 +1247,18 @@ private:
                 if (more) {
                     State ns = in;
                     ns.st.back().kind = F_OBJ_KEY_START;
-                    push_unique(out, std::move(ns));
+                    push_non_ws(out, std::move(ns));
                 }
             }
             return;
         }
         if (top.kind == F_ARR_FIRST) {
-            if (is_ws(c)) { push_unique(out, State{in}); return; }
+            if (is_ws(c)) { step_ws(in, MAX_WS_RUN, out); return; }
             const auto& n = nd(top.node);
             if (c == ']' && n.min_items <= 0) {
                 State ns = in;
                 finish_value(ns);
-                push_unique(out, std::move(ns));
+                push_non_ws(out, std::move(ns));
                 return;
             }
             if (n.max_items < 0 || top.pos < n.max_items) {
@@ -1246,6 +1270,7 @@ private:
                 }
                 if (enode >= 0 && in.st.size() < MAX_STACK) {
                     State ns = in;
+                    ns.ws_run = 0;
                     Frame ef;
                     ef.kind = F_VAL_START;
                     ef.node = enode;
@@ -1256,12 +1281,12 @@ private:
             return;
         }
         if (top.kind == F_ARR_NEXT) {
-            if (is_ws(c)) { push_unique(out, State{in}); return; }
+            if (is_ws(c)) { step_ws(in, MAX_WS_RUN, out); return; }
             const auto& n = nd(top.node);
             if (c == ']' && top.pos >= n.min_items) {
                 State ns = in;
                 finish_value(ns);
-                push_unique(out, std::move(ns));
+                push_non_ws(out, std::move(ns));
             } else if (c == ',' && (n.max_items < 0 || top.pos < n.max_items)) {
                 int enode = n.items_schema;
                 if (enode < 0) {
@@ -1275,7 +1300,7 @@ private:
                     ef.kind = F_VAL_START;
                     ef.node = enode;
                     ns.st.push_back(std::move(ef));
-                    push_unique(out, std::move(ns));
+                    push_non_ws(out, std::move(ns));
                 }
             }
             return;
@@ -1322,7 +1347,8 @@ private:
     }
 
 public:
-    bool init(std::string_view schema_json, bool in_think, int think_close_id, int eos_id = 2) {
+    bool init(std::string_view schema_json, bool in_think, int think_close_id, int eos_id = 2,
+              int think_open_id = -1) {
         JVal doc;
         if (!JParser::parse(schema_json, doc)) return false;
         JsonSchemaCompiler comp;
@@ -1343,9 +1369,13 @@ public:
         s0.st.push_back(std::move(f0));
         states_.push_back(std::move(s0));
         enabled_ = true;
-        in_think_ = in_think;
+        in_think_ = in_think && think_close_id >= 0;
         done_ = false;
         think_close_id_ = think_close_id;
+        think_open_id_ = (!in_think_ && think_close_id >= 0 && think_open_id >= 0 &&
+                          think_open_id != think_close_id)
+                             ? think_open_id
+                             : -1;
         eos_id_ = eos_id;
         return true;
     }
@@ -1372,6 +1402,10 @@ public:
             return;
         }
         bool any_set = false;
+        if (think_open_id_ >= 0 && think_open_id_ < vocab.vocab_size) {
+            set_bit(think_open_id_);
+            any_set = true;
+        }
         if (can_eos(states_)) {
             set_bit(eos_id_);
             any_set = true;
@@ -1421,6 +1455,12 @@ public:
             if (tok == think_close_id_) in_think_ = false;
             return true;
         }
+        const int may_open = think_open_id_;
+        think_open_id_ = -1;
+        if (may_open >= 0 && tok == may_open) {
+            in_think_ = true;
+            return true;
+        }
         if (tok == eos_id_) {
             done_ = true;
             return true;
@@ -1432,5 +1472,18 @@ public:
         return true;
     }
 };
+
+// Return the optional first-token [THINK] id for a structured-output request.
+// When thinking is enabled on a fresh turn, Tekken v15 prompts end at [/INST] and the model
+// emits [THINK] itself; when thinking is disabled or closed, the prompt already ends with [/THINK].
+inline int json_constraint_think_open_id(const std::vector<int>& prompt_ids,
+                                         const std::vector<int>& think_ids,
+                                         bool in_think_req) {
+    if (in_think_req || think_ids.size() != 2 || prompt_ids.empty()) return -1;
+    const int open_id = think_ids[0];
+    const int close_id = think_ids[1];
+    if (open_id < 0 || close_id < 0 || open_id == close_id) return -1;
+    return (prompt_ids.back() != close_id) ? open_id : -1;
+}
 
 } // namespace nc
