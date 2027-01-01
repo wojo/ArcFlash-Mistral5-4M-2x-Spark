@@ -315,9 +315,13 @@ AF_KNOB(AF_MOE_HYBRID_M16, GRAPH, SAME_BITS, 0, 0, 0, 1, "decode MoE (T=9..16): 
 
 // --- v1.3 confidence-adaptive K=6 MTP, joint copy+MTP, lazy NCCL, 64-bit RoCE WFE, and rank-1 ablit sidecar ---
 AF_KNOB(AF_MTP_ADAPT_K6, BOOT, DECODE_NUM, 0, 0, 0, 1, "TP=2 FITQ2: confidence-adaptive recursive MTP up to K=6 in B=1 conditional super-graph and P809 T=1 argmax confidence for greedy T=0 lanes (B=1..8)")
-AF_KNOB(AF_MTP_FIRST1, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "cap a request's first decode round after prefill at K=1 draft for lower TTFT (P3264)")
-AF_KNOB(AF_PF_OVERLAP_K, RUNTIME, DECODE_NUM, 0, 0, 0, 4, "cap MTP draft depth K during active concurrent prefill slicing (pf_cursor.active || ran_adm_quantum) to shrink decode step latency and inter-token gap while lifting prefill duty cycle (0 = off)")
+AF_KNOB(AF_MTP_K6_C6_X10, RUNTIME, DECODE_NUM, 0, 0, 0, 150, "override K=6 conditional gate cost in tenths of a ms (0 = NC_V6_COND_C6 default 5.5 ms; 150 effectively disables K=6 while keeping K<=5)")
+AF_KNOB(AF_MTP_K6_GREEDY, RUNTIME, DECODE_NUM, 1, 1, 0, 1, "with AF_MTP_ADAPT_K6=1: route B=1 greedy T=0 lanes through the conditional super-graph (0 = keep B=1 greedy on v1.2 path)")
+AF_KNOB(AF_MTP_FIRST1, RUNTIME, DECODE_NUM, 0, 0, 0, 2, "cap a request's first decode round after prefill at K=1 draft (1 = all requests, 2 = only B>=2 or prompt >= 2048 tokens)")
+AF_KNOB(AF_PF_OVERLAP_K, RUNTIME, DECODE_NUM, 0, 0, 0, 4, "cap MTP draft depth K during active long-prompt prefill slicing (ran_long_slice, !sess.af_short) to shrink decode step latency and gap (0 = off)")
+AF_KNOB(AF_PF_GAP_CAP_MS, RUNTIME, SAME_BITS, 0, 0, 0, 200, "combined inter-token gap budget in ms for concurrent prefill slices: caps eff_q and eff_cap to clamp(gap_cap - dec_ema_by_b - 5, 16, 80) ms (0 = off)")
 AF_KNOB(AF_COPY_JOINT_MTP, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "joint Copy + MTP multi-lane admission across mixed greedy/sampled lanes within ROW_LIMIT=32 (P168)")
+AF_KNOB(AF_COPY_CLIFF16, RUNTIME, DECODE_NUM, 0, 0, 0, 1, "cap extra copy promotions at 16 verify rows for mixed all-sampled batches whose existing plan already fits <= 16 rows")
 AF_KNOB(AF_LAZY_NCCL, BOOT, SAME_BITS, 0, 0, 0, 1, "TP>1: initialize direct ConnectX-7 RDMA first and defer dlopen(libnccl) + ncclCommInitRank unless RDMA fails or a fallback collective runs (~400-600 MiB/rank saved)")
 AF_KNOB(AF_ROCE_WFE, BOOT, SAME_BITS, 0, 0, 0, 1, "Linux AArch64 + HWCAP2_WFXT: watchdog-safe 64-bit LDXR + bounded WFET idle parking in the ConnectX-7 RDMA proxy thread after draining all completions")
 AF_KNOB(AF_ROCE_WFE_US, BOOT, SAME_BITS, 30, 30, 10, 200, "with AF_ROCE_WFE=1: maximum WFET slice in microseconds (clamped to next CQ/guard monotonic deadline; 20-50 us recommended)")

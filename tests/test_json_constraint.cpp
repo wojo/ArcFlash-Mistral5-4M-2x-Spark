@@ -427,12 +427,44 @@ static void test_tool_call_escape() {
     assert(!jc3.advance(v, TOOL_CALLS));
 }
 
+static void test_mixed_str_endings() {
+    // Merged tokens like `."`, `!"`, `)"`, `."\n` must stay legal inside unbounded JSON strings,
+    // while tokens embedding raw control bytes inside a string must remain blocked.
+    nc::JsonVocab v;
+    v.init_synthetic(
+        {"{", "}", ":", "\"", "note", "ok", ".\"", "!\"", ")\"", ".\"\n", "a\nb", "a\"x"},
+        6, 2);
+    auto tok = [&](const std::string& p) {
+        for (int i = v.num_special; i < v.vocab_size; ++i)
+            if (v.tok_bytes[i] == p) return i;
+        std::abort();
+    };
+    const char* schema = R"({"type":"object","properties":{"note":{"type":"string"}},"required":["note"],"additionalProperties":false})";
+    nc::JsonConstraint jc;
+    assert(jc.init(schema, false, -1, 2));
+    for (const char* t : {"{", "\"", "note", "\"", ":", "\""}) assert(jc.advance(v, tok(t)));
+    std::vector<uint32_t> bits;
+    jc.fill_allowed_bitset(v, bits);
+    assert(bit_is_set(bits, tok("ok")));
+    assert(bit_is_set(bits, tok(".\"")));
+    assert(bit_is_set(bits, tok("!\"")));
+    assert(bit_is_set(bits, tok(")\"")));
+    assert(bit_is_set(bits, tok(".\"\n")));
+    assert(!bit_is_set(bits, tok("a\nb")));
+    assert(!bit_is_set(bits, tok("a\"x")));
+    assert(jc.advance(v, tok(".\"")));
+    assert(jc.advance(v, tok("}")));
+    jc.fill_allowed_bitset(v, bits);
+    assert(bit_is_set(bits, 2)); // EOS
+}
+
 int main() {
     test_json_object_synthetic();
     test_json_schema_synthetic();
     test_think_open_once();
     test_whitespace_cap();
     test_tool_call_escape();
+    test_mixed_str_endings();
     test_real_tekken_if_present();
     std::printf("test_json_constraint: ALL PASSED\n");
     return 0;

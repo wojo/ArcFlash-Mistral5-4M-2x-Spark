@@ -13245,6 +13245,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     const bool   af_pf_tp2     = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && tp_.world() == 2 && af(AF_PF_CURSOR_TP2) != 0;
     const double af_pf_r_max   = af_pf_tp2 ? 5.0 : 2.50;
     double       af_dec_ema_ms = 0.0;
+    double       af_dec_ema_by_b[4] = {0.0, 0.0, 0.0, 0.0};
     for (int c = 0; c < 3 && af_pf_tp2; ++c) { pf_cls_r[c] = 2.0; pf_cls_r_small[c] = 2.5; }
     // [/AF]
 
@@ -14126,6 +14127,16 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             eff_cap = std::max(eff_cap, std::min(1.2 * eff_q, static_cast<double>(af(AF_PF_SHORT_MS))));
         }
         // [/AF]
+        // [AF:AF_PF_GAP_CAP_MS] Combined gap budget: bound slice duration by active batch size decode EMA + 5 ms reserve.
+        if (cnt_decoding > 0 && af(AF_PF_GAP_CAP_MS) > 0) {
+            const int bidx = std::min(3, std::max(0, cnt_decoding - 1));
+            const double b_ema = (af_dec_ema_by_b[bidx] > 0.0) ? af_dec_ema_by_b[bidx]
+                                 : ((af_dec_ema_ms > 0.0) ? af_dec_ema_ms : 40.0);
+            const double gap_cap = af_pf_gap_slice_cap(static_cast<int>(af(AF_PF_GAP_CAP_MS)), b_ema, 5.0);
+            eff_q   = std::min(eff_q, gap_cap);
+            eff_cap = std::min(eff_cap, gap_cap);
+        }
+        // [/AF]
         if (cnt_decoding == 0) {
             pf_last_q_bucket = -1;
         } else {
@@ -14215,10 +14226,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         if (cnt_decoding == 0) {
             adm_credit_ms = 0.0;
             pf_deficit_ms = 0.0;
-            if (af(AF_PF_OVERLAP_K) > 0) af_dec_ema_ms = 0.0;
+            if (af(AF_PF_OVERLAP_K) > 0 || af(AF_PF_GAP_CAP_MS) > 0) {
+                af_dec_ema_ms = 0.0;
+                for (double& v : af_dec_ema_by_b) v = 0.0;
+            }
         }
         const bool can_run_adm = (cnt_decoding == 0) || (adm_credit_ms >= 0.0);
         bool ran_adm_quantum = false;
+        bool ran_long_slice  = false;
 
         // [AF:AF_IMG_EMBED_WINDOW] the next chunk of a prompt needs images that are not encoded yet
         for (int s = 0; s < num_slots; ++s) {
@@ -14591,6 +14606,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         if (!ran_adm_quantum && pf_cursor.active && can_run_adm) {
             auto& sess = *active[pf_cursor.slot_id];
+            if (cnt_decoding > 0 && !sess.af_short) ran_long_slice = true;
             const int n_blocks = static_cast<int>(weights_.blocks.size());
             const bool drain_cursor = (cnt_decoding == 0) || !env_prefill_cursor;
             double v2_pred_ms = 0.0;
@@ -15344,6 +15360,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 use_cursor_now && use_pf_cur_v2 && env_pf_cur_small &&
                 (cur_len > 0) && (cur_len < env_prefill_cursor_min_len);
             if (use_cursor_now && (cur_len >= env_prefill_cursor_min_len || start_small_cursor)) {
+                if (cnt_decoding > 0 && !sess.af_short) ran_long_slice = true;
                 // [AF:ORDERED_UPLOAD]
                 af_upload(scratch_.cursor_d_tokens, sess.req.prompt_ids.data() + pos, static_cast<size_t>(cur_len) * sizeof(int));
                 // [/AF]
@@ -15847,10 +15864,27 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 only_copies &= k > 0 && copied > 0;
             }
             af_copy_rcap = afm::copy_row_cap(B, env_multi_rcap, packed_limit, only_copies);
-            afm::promote_copies(plan, B, af_copy_rcap);
+            int promo_cap = af_copy_rcap;
+            if (af(AF_COPY_CLIFF16) != 0 && !only_copies) {
+                bool all_sampled = true;
+                int base_rows = 0;
+                for (int b = 0; b < B; ++b) {
+                    all_sampled &= use_stochastic_spec[b];
+                    base_rows += 1 + plan[b].k;
+                }
+                if (all_sampled && base_rows <= 16) promo_cap = std::min(promo_cap, 16);
+            }
+            afm::promote_copies(plan, B, promo_cap);
             for (int b = 0; b < B; ++b) used_k[b] = plan[b].k;
         }
         // [/AF]
+
+        const int64_t af_first1_mode = af(AF_MTP_FIRST1);
+        auto af_first1_hit = [&](const ActiveSession& ss) -> bool {
+            if (af_first1_mode <= 0 || ss.stats.mtp_cycles != 0) return false;
+            if (af_first1_mode == 1) return true;
+            return (B >= 2) || (ss.req.prompt_ids.size() >= 2048);
+        };
 
         int max_gpu_draft_k = 0;
         bool any_spec = false;
@@ -15870,7 +15904,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 used_copy_draft[b] = true;
             } else if (used_k[b] > 0) {
                 // [AF:AF_MTP_FIRST1] P3264: cap a request's first MTP decode round after prefill at K=1 draft.
-                if (af(AF_MTP_FIRST1) != 0 && active[dec_slots[b]]->stats.mtp_cycles == 0 && used_k[b] > 1) {
+                if (af_first1_hit(*active[dec_slots[b]]) && used_k[b] > 1) {
                     used_k[b] = 1;
                 }
                 max_gpu_draft_k = std::max(max_gpu_draft_k, used_k[b]);
@@ -15906,7 +15940,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }();
         const bool can_v6_cond_b1 =
             env_v6_cond_graph && !env_v5_adaptive_spec && !env_pv_telemetry && env_block_verify &&
-            is_flash_tp_srv && (B == 1) && !used_copy_draft[0] && (use_stochastic_spec[0] || af_mtp_k6) &&
+            is_flash_tp_srv && (B == 1) && !used_copy_draft[0] && (use_stochastic_spec[0] || (af_mtp_k6 && af(AF_MTP_K6_GREEDY) != 0)) &&
             (used_k[0] >= 1) && can_use_pca && weights_.pca_draft_head.enabled &&
             (weights_.pca_draft_head.rank == 256) && tp4_mtp_graph_enabled_ && tp4_trunk_graph_enabled_ &&
             enable_dist_stoch_verify_ && tp4_graph_dedup_warmed_ && slots_[dec_slots[0]].mtp_hidden_synced &&
@@ -16083,7 +16117,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }();
             static const float env_cond_c6 = []() {
                 const char* e = std::getenv("NC_V6_COND_C6");
-                return e ? static_cast<float>(std::atof(e)) : 4.25f;
+                // Break-even at ~58 tok/s (4.25 * 0.058 / 0.045 = 5.48 ms)
+                return e ? static_cast<float>(std::atof(e)) : 5.5f;
             }();
             static const float env_cond_q6 = []() {
                 const char* e = std::getenv("NC_V6_COND_Q6");
@@ -16095,8 +16130,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (env_cond_fixed_k >= 1 && env_cond_fixed_k <= k_cap_v6) {
                 k_max_c = std::min(env_cond_fixed_k, depth_in[0].kv_headroom);
             }
-            if (af(AF_MTP_FIRST1) != 0 && sess0.stats.mtp_cycles == 0) k_max_c = std::min(k_max_c, 1);
-            if (af(AF_PF_OVERLAP_K) > 0 && (pf_cursor.active || ran_adm_quantum)) {
+            if (af_first1_hit(sess0)) k_max_c = std::min(k_max_c, 1);
+            if (af(AF_PF_OVERLAP_K) > 0 && ran_long_slice) {
                 k_max_c = std::min(k_max_c, static_cast<int>(af(AF_PF_OVERLAP_K)));
             }
             k_max_c = std::min(k_max_c, af_k_res[0]); // [AF:AF_KV_RESERVE_FIX]
@@ -16124,7 +16159,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 ccfg.q_k4_thresh = env_cond_q4;
                 ccfg.cost_k5_ms  = env_cond_c5;
                 ccfg.q_k5_thresh = env_cond_q5;
-                ccfg.cost_k6_ms  = env_cond_c6;
+                ccfg.cost_k6_ms  = (af(AF_MTP_K6_C6_X10) > 0)
+                                   ? (0.1f * static_cast<float>(af(AF_MTP_K6_C6_X10))) : env_cond_c6;
                 ccfg.q_k6_thresh = env_cond_q6;
                 ccfg.is_master   = 1;
                 ccfg.is_greedy   = v6_greedy ? 1 : 0;
@@ -16319,9 +16355,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     m_sids[b]            = s;
                     m_pos[b]             = pos_before[b];
                     m_itoks[b]           = verify_window[b][0];
-                    int km_b             = (af(AF_MTP_FIRST1) != 0 && sess.stats.mtp_cycles == 0 && !used_copy_draft[b])
+                    int km_b             = (af_first1_hit(sess) && !used_copy_draft[b])
                                            ? std::min(1, k_max_m[b]) : k_max_m[b];
-                    if (af(AF_PF_OVERLAP_K) > 0 && (pf_cursor.active || ran_adm_quantum) && !used_copy_draft[b]) {
+                    if (af(AF_PF_OVERLAP_K) > 0 && ran_long_slice && !used_copy_draft[b]) {
                         km_b = std::min(km_b, static_cast<int>(af(AF_PF_OVERLAP_K)));
                     }
                     mcfg.k_max[b]        = km_b;
@@ -17741,6 +17777,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             double dec_ms = std::chrono::duration<double, std::milli>(t_prof_end - t_prof_0).count();
             dec_ms = af_strict_ms(dec_ms, 40.0); // [AF:AF_STRICT_SUMS] [/AF]
             af_dec_ema_ms = af_pf_step_ema(af_dec_ema_ms, dec_ms); // [AF:AF_PF_CURSOR_TP2]
+            {
+                const int bidx = std::min(3, std::max(0, B - 1));
+                af_dec_ema_by_b[bidx] = af_pf_step_ema(af_dec_ema_by_b[bidx], dec_ms);
+            }
             af_burst.decoded(dec_ms); // [AF:PF_BURST_HOLD] [/AF]
             const int af_adm_pct = af(AF_ADM_CREDIT_PCT) > 0 ? static_cast<int>(af(AF_ADM_CREDIT_PCT)) : env_adm_credit_pct;
             const int af_pct = std::max(af_adm_pct, af_share); // [AF:PF_SHORT_SHARE] [/AF]

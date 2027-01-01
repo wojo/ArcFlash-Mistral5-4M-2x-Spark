@@ -18,6 +18,13 @@ inline double af_pf_quantum_ms(int frac_pct, double ema_ms) {
     return q < 16.0 ? 16.0 : (q > 80.0 ? 80.0 : q);
 }
 
+// Combined inter-token gap budget (AF_PF_GAP_CAP_MS): upper bound on one prefill slice so decode_step + slice + reserve
+// stays within gap_cap_ms, clamped to [16, 80] ms to guarantee forward progress.
+inline double af_pf_gap_slice_cap(int gap_cap_ms, double ema_ms, double reserve_ms = 5.0) {
+    const double q = static_cast<double>(gap_cap_ms) - ((ema_ms > 0.0) ? ema_ms : 40.0) - reserve_ms;
+    return q < 16.0 ? 16.0 : (q > 80.0 ? 80.0 : q);
+}
+
 // The slice that gives prefill share_pct percent (1 to 95) of the time when one slice runs per decode step, from 16 ms to max_ms.
 inline double af_pf_short_ms(int share_pct, double max_ms, double ema_ms) {
     const double q = ((ema_ms > 0.0) ? ema_ms : 50.0) * static_cast<double>(share_pct) / static_cast<double>(100 - share_pct);

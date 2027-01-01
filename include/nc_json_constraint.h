@@ -366,6 +366,7 @@ public:
     std::vector<uint8_t> tok_is_free_str;
     std::vector<uint8_t> tok_has_special; // control token (< num_special)
     std::vector<int> free_str_ids;
+    std::vector<int> mixed_str_ids;
     std::array<std::vector<int>, 256> by_first_byte;
     bool loaded = false;
 
@@ -375,6 +376,7 @@ public:
         tok_is_free_str.assign(vocab_size, 0);
         tok_has_special.assign(vocab_size, 0);
         free_str_ids.clear();
+        mixed_str_ids.clear();
         for (auto& b : by_first_byte) b.clear();
         for (int id = 0; id < vocab_size; ++id) {
             if (id < num_special) {
@@ -387,6 +389,8 @@ public:
             if (is_free_str_token(s)) {
                 tok_is_free_str[id] = 1;
                 free_str_ids.push_back(id);
+            } else if (static_cast<unsigned char>(s[0]) >= 0x20 && s[0] != '"' && s[0] != '\\') {
+                mixed_str_ids.push_back(id);
             }
         }
         loaded = true;
@@ -1426,6 +1430,11 @@ public:
                     if (!feed_bytes(states_, vocab.tok_bytes[id]).empty()) {
                         set_bit(id); any_set = true;
                     }
+                }
+            }
+            for (int id : vocab.mixed_str_ids) {
+                if (!feed_bytes(states_, vocab.tok_bytes[id]).empty()) {
+                    set_bit(id); any_set = true;
                 }
             }
             if (!any_set) set_bit(eos_id_);

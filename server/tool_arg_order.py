@@ -217,6 +217,8 @@ class ToolArgOrderCache:
             return tc
         if _typed_digest(self._salt, caller_hash, call_id, fn_name, parsed) != digest:
             return tc
+        if isinstance(raw_args, str) and _extract_key_tree(parsed) == tree:
+            return tc
         reordered = _apply_key_tree(parsed, tree)
         if compact_sep:
             restored_str = json.dumps(reordered, separators=(",", ":"), ensure_ascii=False)
