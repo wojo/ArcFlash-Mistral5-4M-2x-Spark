@@ -841,7 +841,7 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.max_win_slots     = max_win_slots;
 
     // P0.1 & P0.2: Sparse Draft Arena + 3-Kernel Parallel Block Verifier Scratch (~2-4 MiB total!)
-    const int max_props   = std::max(5, max_slots_i * Scratchpad::PROP_STRIDE);
+    const int max_props   = std::max(6, max_slots_i * Scratchpad::PROP_STRIDE);
     scratch_.draft_arena.max_proposals = max_props;
     scratch_.draft_arena.ids       = static_cast<int32_t*>(alloc(static_cast<size_t>(max_props) * SPARSE_DRAFT_MAX_K * sizeof(int32_t)));
     scratch_.draft_arena.probs     = static_cast<double*>(alloc(static_cast<size_t>(max_props) * SPARSE_DRAFT_MAX_K * sizeof(double)));
@@ -1102,6 +1102,10 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     // the actual geometry is known. Early returns release it automatically.
     AfAtticPtr loan;
     const bool use_attic = af(AF_KV_ATTIC) != 0;
+    if (use_attic && AtticRange::requested()) {
+        std::fprintf(stderr, "[attic] Fatal: NC_SPARK_ATTIC=1 cannot combine with AF_KV_ATTIC=1 (display carveout is already borrowed by AF_KV_ATTIC).\n");
+        return false;
+    }
     if (use_attic) {
         if (!tp_.active() || tp_.world() != 2 || !nc_env_on("NC_KV_PAGED", true)) {
             std::fprintf(stderr, "[af-attic] AF_KV_ATTIC=1 requires TP2 and paged KV.\n");
@@ -15785,9 +15789,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         // [AF:AF_MULTI] What the fused multi lane graph may take besides sampled lanes with an MTP draft
         // [AF:AF_MULTI_COPY6] An ordinary batch keeps its configured mixing and reservation policy.
         const bool af_mtp_k6 = is_fitq2_tp2_dec && (af(AF_MTP_ADAPT_K6) != 0);
-        const bool af_copy_joint = is_fitq2_tp2_dec && (af(AF_COPY_JOINT_MTP) != 0);
-        const bool af_has_copy = (af_deep_copy || af_copy_joint) && std::any_of(depth_in.begin(), depth_in.end(),
-            [](const LaneDepthInput& lane) { return lane.copy_k > 0; });
+        const bool af_copy_joint = is_fitq2_tp2_dec && (af(AF_COPY_JOINT_MTP) != 0) && (B >= 2) && (B <= afm::MAX_LANES);
+        const bool af_has_copy = (B >= 2) && (B <= afm::MAX_LANES) && (af_deep_copy || af_copy_joint) &&
+            std::any_of(depth_in.begin(), depth_in.end(), [](const LaneDepthInput& lane) { return lane.copy_k > 0; });
         const int  af_mix    = is_fitq2_tp2_dec
             ? (static_cast<int>(af(AF_MULTI_MIXED)) | (af_has_copy ? 2 : 0) | (af_copy_joint ? 6 : 0) | (af_mtp_k6 ? 4 : 0))
             : 0;
@@ -15843,16 +15847,6 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         // [/AF]
 
-        // [AF:AF_MTP_FIRST1] P3264: cap a request's first decode round after prefill at K=1 draft for faster TTFT.
-        if (af(AF_MTP_FIRST1) != 0) {
-            for (int b = 0; b < B; ++b) {
-                if (active[dec_slots[b]]->stats.mtp_cycles == 0 && !used_copy_draft[b] && used_k[b] > 1) {
-                    used_k[b] = 1;
-                }
-            }
-        }
-        // [/AF]
-
         int max_gpu_draft_k = 0;
         bool any_spec = false;
         bool any_sparse_draft = false;
@@ -15862,7 +15856,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         std::vector<bool> used_hybrid_copy(B, false);
         for (int b = 0; b < B; ++b) {
             const bool th_active = active[dec_slots[b]]->req.tool_header.active() ||
-                                   active[dec_slots[b]]->req.json_constraint.enabled();
+                                   active[dec_slots[b]]->req.json_constraint.constraining();
             if (th_active) any_tool_header_step = true;
             if (th_active || active[dec_slots[b]]->close_think_next) {
                 used_k[b] = 0;
@@ -15870,6 +15864,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (depth_in[b].copy_k > 0 && used_k[b] > 0) {
                 used_copy_draft[b] = true;
             } else if (used_k[b] > 0) {
+                // [AF:AF_MTP_FIRST1] P3264: cap a request's first MTP decode round after prefill at K=1 draft.
+                if (af(AF_MTP_FIRST1) != 0 && active[dec_slots[b]]->stats.mtp_cycles == 0 && used_k[b] > 1) {
+                    used_k[b] = 1;
+                }
                 max_gpu_draft_k = std::max(max_gpu_draft_k, used_k[b]);
                 gpu_drafted_k[b] = used_k[b];
                 if (use_stochastic_spec[b]) {
@@ -16089,10 +16087,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
             const int dsa_topk = weights_.cfg.dsa_topk;
             int k_max_c = std::min(env_cond_kmax, depth_in[0].kv_headroom);
-            if (af(AF_MTP_FIRST1) != 0 && sess0.stats.mtp_cycles == 0) k_max_c = std::min(k_max_c, 1);
             if (env_cond_fixed_k >= 1 && env_cond_fixed_k <= k_cap_v6) {
                 k_max_c = std::min(env_cond_fixed_k, depth_in[0].kv_headroom);
             }
+            if (af(AF_MTP_FIRST1) != 0 && sess0.stats.mtp_cycles == 0) k_max_c = std::min(k_max_c, 1);
             k_max_c = std::min(k_max_c, af_k_res[0]); // [AF:AF_KV_RESERVE_FIX]
             const bool long_ctx_c = (pos_before[0] + 2 > dsa_topk) || (mtp_base_pos[0] + 1 > dsa_topk);
             if (!long_ctx_c) {
@@ -16315,8 +16313,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     m_itoks[b]           = verify_window[b][0];
                     mcfg.k_max[b]        = (af(AF_MTP_FIRST1) != 0 && sess.stats.mtp_cycles == 0 && !used_copy_draft[b])
                                            ? std::min(1, k_max_m[b]) : k_max_m[b];
-                    mcfg.k_min[b]        = (env_multi_fixed_k >= 1 && env_multi_fixed_k <= 3)
+                    const int k_min_raw  = (env_multi_fixed_k >= 1 && env_multi_fixed_k <= 3)
                                            ? std::min(env_multi_fixed_k, k_max_m[b]) : 1;
+                    mcfg.k_min[b]        = std::min(k_min_raw, mcfg.k_max[b]);
                     mcfg.mtp_base_pos[b] = mtp_base_pos[b];
                     for (int d = 0; d < 4; ++d) {
                         mcfg.sw_ema[b][d]     = sess.sw_ema[d];

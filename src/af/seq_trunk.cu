@@ -68,6 +68,7 @@ SeqSlots plan_slots(const ModelWeights& w) {
     for (const auto& b : w.blocks) {
         if (b.spec.mixer == MixerType::GDP) {
             mixer = std::max(mixer, s8_bytes(b.gdp.wo));
+            if (b.gdp.peer_wo.data != nullptr) mixer = std::max(mixer, SeqSlots::align(s8_bytes(b.gdp.wo)) + s8_bytes(b.gdp.peer_wo));
             next  = std::max(next, s8_bytes(b.gdp.wqkv_gate));
         } else {
             mixer = std::max({mixer, s8_bytes(b.smqa.wo), s8_bytes(b.smqa.idx_wq_b)});
@@ -116,6 +117,26 @@ void launch_qp_local_ffn(const SeqStripes& sp, int rank, const DecoderBlockWeigh
     }
 }
 
+void launch_qp_local_next_smqa(const SeqStripes& sp, int rank, const DecoderBlockWeights& blk, const DecoderBlockWeights& nb,
+                               int D, int S, float forget, float eps, __nv_bfloat16* wide, const __nv_bfloat16* partials,
+                               __nv_bfloat16* own_a, __nv_bfloat16* own_b, cudaEvent_t* ready, cudaStream_t stream,
+                               bool owned_wide)
+{
+    const size_t d = static_cast<size_t>(D);
+    const bf16* p1 = partials + QpSmqa::partial(SeqPart(sp.T, SEQ_TRUNK_WORLD).n_owned, 1, D);
+    const bool two = (nb.spec.ffn == FfnType::MOE);
+    const bf16* r2 = two ? nb.moe.shortcut_read_logit : nullptr;
+    const bf16* n2 = two ? nb.moe.shortcut_norm : nullptr;
+    for (int s = 0; s < sp.n_stripes(); ++s) {
+        const size_t r = sp.stripe_base(s), o = r / SEQ_TRUNK_WORLD;
+        launch_qp_local_next_smqa_stripe(rank, wide + (owned_wide ? o : r) * S * d, partials + o * d, p1 + o * d,
+            blk.attn_res.write_logit, blk.attn_res.retention_logit, forget, nb.attn_res.read_logit, nb.attn_norm,
+            own_a + o * d, r2, n2, two ? (own_b + o * d) : nullptr,
+            sp.stripe_rows(s), D, S, eps, stream, owned_wide);
+        record(ready[s], stream);
+    }
+}
+
 SeqTrunk::~SeqTrunk() {
     for (auto* v : {&a_, &y_, &n_}) for (cudaEvent_t e : *v) cudaEventDestroy(e);
     for (cudaEvent_t e : {mixed_, experts_, latent_, db_, db_all_, short_, short_all_, done_, expanded_, projected_}) if (e != nullptr) cudaEventDestroy(e);
@@ -145,6 +166,8 @@ std::string SeqTrunk::refusal(const ModelWeights& w, const SeqTrunkBufs& b, int 
             if (!fitq_rot(g.wqkv_gate)) return "wqkv_gate is not FITQ2" + at;
             // The fused gated norm of this wo leaves gdp_norm_out unused, the trunk keeps owned rows there.
             if (!fitq_rot(g.wo) || c.gdp_v_head_dim != 64 || g.wo.K != c.local_gdp_heads(world) * 64) return "gdp.wo is not FITQ2 with 64 wide heads" + at;
+            if (b.gdp_owner_wo && (D != 5632 || g.wo.K != 1280 || !same_kind(g.peer_wo, g.wo)))
+                return "AF_GDP_OWNER_WO: peer gdp.wo is missing or of unsupported shape" + at;
             if (i > 0 && (g.w_decay_beta_full.data == nullptr || g.w_decay_beta_full.mode != WeightQuantMode::BF16 ||
                           g.w_decay_beta_full.N != SEQ_TRUNK_WORLD * g.w_decay_beta.N)) return "the full decay/beta matrix is not loaded" + at;
         } else {
@@ -315,8 +338,9 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
         const bool is_moe = blk.spec.ffn == FfnType::MOE, is_none = blk.spec.ffn == FfnType::NONE;
         const bool smqa   = blk.spec.mixer != MixerType::GDP;
         const bool qp = smqa && b_.qp_smqa;
+        const bool gdp_owo = !smqa && b_.gdp_owner_wo;
         const bool owner = is_moe && b_.owner_ffn;   // [AF:AF_OWNER_FFN]
-        const bool local_ffn = qp && owner && b_.qp_local_ffn;
+        const bool local_ffn = (qp && owner && b_.qp_local_ffn) || (gdp_owo && owner);
         bool deferred = false;
 
         if (mark) mark(bi, 0);
@@ -346,7 +370,12 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
 
         wait(st.rdma, mixed_);
         if (is_none) {
-            reduce_for_next(b_.mixer_out, blk.attn_res, nb, 0, T, n_.data(), sp.n_stripes());
+            if (gdp_owo && nb != nullptr && nb->spec.mixer == MixerType::SPARSE_MQA && b_.qp_smqa) {
+                launch_qp_local_next_smqa(sp, ch.rank, blk, *nb, D, S, forget, eps, wide, b_.mixer_out,
+                                          own_a_, own_b_, n_.data(), st.rdma, owned_wide);
+            } else {
+                reduce_for_next(b_.mixer_out, blk.attn_res, nb, 0, T, n_.data(), sp.n_stripes());
+            }
         } else {
             LinearWeight w1 = is_moe ? blk.moe.shared_w1 : blk.dense_ffn.w1;
             LinearWeight w2 = is_moe ? blk.moe.shared_w2 : blk.dense_ffn.w2;
@@ -354,7 +383,7 @@ void SeqTrunk::run(const ModelWeights& w, const RdmaDevChannel& ch, const SeqTru
                 // No other rank reads these rows. Write the A8 input once into its unit
                 // and signal the same stripes as the gather, before waiting for experts.
                 launch_qp_local_ffn(sp, ch.rank, blk, D, S, forget, eps, wide, b_.mixer_out, aq, asc, asum, a_.data(), st.rdma, owned_wide);
-            } else if (qp) {
+            } else if (qp || gdp_owo) {
                 // [AF:AF_OWNER_FFN] also keeps the BF16 rows, from which each unit quantises its own set
                 launch_rdma_wide_local_ag_a8(
                     ch, wide, b_.mixer_out, blk.attn_res.write_logit, blk.attn_res.retention_logit, forget, blk.ffn_res.read_logit, blk.ffn_norm, w1.fitq_sign_in,

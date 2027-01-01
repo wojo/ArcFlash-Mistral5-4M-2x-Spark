@@ -109,7 +109,8 @@ static void check_agreement() {
     differs([](SeqTrunkWire& b) { b.enabled |= 4; }, "AF_OWNER_FFN");
     differs([](SeqTrunkWire& b) { b.enabled |= 8; }, "AF_QP_LOCAL_FFN");
     differs([](SeqTrunkWire& b) { b.enabled |= 16; }, "AF_ARENA_SEQ_SLIM");
-    differs([](SeqTrunkWire& b) { b.enabled |= 32; }, "unknown");
+    differs([](SeqTrunkWire& b) { b.enabled |= 32; }, "AF_GDP_OWNER_WO");
+    differs([](SeqTrunkWire& b) { b.enabled |= 64; }, "unknown");
     SeqTrunkWire both = a; both.enabled = 7;
     CHECK(seq_first_difference(both, both).empty() && both.qp_smqa() && both.owner_ffn() && sizeof(both) == 32, "all three settings");
     SeqTrunkWire local = both; local.enabled |= 8;

@@ -99,6 +99,7 @@
   "AF_MOE_HYBRID_M16": "decode T=9..16 hybrid M8/M16 chunking is gated off under AF_STRICT_SUMS=1, checked by matrix v11",
   "AF_LAZY_NCCL": "startup-only ConnectX-7 RDMA initialization order (defers libnccl), checked by matrix v13",
   "AF_ROCE_WFE AF_ROCE_WFE_US": "idle RDMA proxy polling sleep policy on Linux AArch64 HWCAP2_WFXT, checked by matrix v13",
+  "AF_DSA_TIGHT AF_GDP_OWNER_WO": "v1.3 prefill speedups (tight DSA indexer + TP2 owner GDP wo), checked by matrix v13",
   "AF_MOE_CENSUS": "test-only readback of expert counts, changes overlap and batch admission timing",
   "AF_PARK": "acts only when the KV pool runs out, which no case here does",
   "AF_SLOT_MAX_TOKENS": "refuses long prompts, it computes nothing",

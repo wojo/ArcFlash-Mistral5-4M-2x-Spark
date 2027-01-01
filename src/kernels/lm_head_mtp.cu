@@ -3456,7 +3456,8 @@ __global__ void pca_dist_pack_pairs_kernel(
         return;
     }
 
-    // Greedy lane: reduce locally to 1 single best (global_id, logit) pair (8 bytes on wire!)
+    // Greedy lane: reduce locally to best (global_id, max_logit) PLUS exact T=1 shortlist partition stats
+    // (24 bytes/rank on wire: {best_id, best_v}, {-1, local_z}, {-2, local_wl}) for global P809 confidence!
     float best_v = -FLT_MAX;
     int32_t best_id = vocab_row0;
     for (int i = tid; i < K_local; i += blockDim.x) {
@@ -3469,6 +3470,8 @@ __global__ void pca_dist_pack_pairs_kernel(
     warp_reduce_max_f32(best_v, best_id);
     __shared__ float   s_v[8];
     __shared__ int32_t s_i[8];
+    __shared__ double  s_z[8];
+    __shared__ double  s_wl[8];
     if (lane == 0) { s_v[warp] = best_v; s_i[warp] = best_id; }
     __syncthreads();
     if (tid == 0) {
@@ -3476,8 +3479,29 @@ __global__ void pca_dist_pack_pairs_kernel(
         for (int w = 1; w < 8; ++w) {
             if (s_v[w] > fv || (s_v[w] == fv && s_i[w] < fi)) { fv = s_v[w]; fi = s_i[w]; }
         }
-        dst[0] = RdmaSparsePair{fi, fv};
-        out_cnts[b]       = 1;
+        s_v[0] = fv;
+        s_i[0] = fi;
+    }
+    __syncthreads();
+    const double lmax_d = static_cast<double>(s_v[0]);
+    double lz = 0.0, lwl = 0.0;
+    for (int i = tid; i < K_local; i += blockDim.x) {
+        const double diff = static_cast<double>(lgt_b[i]) - lmax_d;
+        const double w = exp(diff);
+        lz  += w;
+        lwl += w * diff;
+    }
+    lz  = warp_reduce_sum_f64(lz);
+    lwl = warp_reduce_sum_f64(lwl);
+    if (lane == 0) { s_z[warp] = lz; s_wl[warp] = lwl; }
+    __syncthreads();
+    if (tid == 0) {
+        double tot_z = 0.0, tot_wl = 0.0;
+        for (int w = 0; w < 8; ++w) { tot_z += s_z[w]; tot_wl += s_wl[w]; }
+        dst[0] = RdmaSparsePair{s_i[0], s_v[0]};
+        dst[1] = RdmaSparsePair{-1, static_cast<float>(tot_z)};
+        dst[2] = RdmaSparsePair{-2, static_cast<float>(tot_wl)};
+        out_cnts[b]       = 3;
         out_prop_slots[b] = eff_slot;
     }
 }
@@ -3533,8 +3557,9 @@ __global__ void dist_pca_draft_finalize_kernel(
     double  lmax = -1e300;
     int32_t larg = INT32_MAX;
     for (int m = tid; m < raw_cnt; m += blockDim.x) {
-        double  lv  = out_probs[m];
         int32_t vid = out_ids[m];
+        if (vid < 0) continue; // skip P809 sentinel stats (-1=local_z, -2=local_wl)
+        double  lv  = out_probs[m];
         if (lv > lmax || (lv == lmax && vid < larg)) {
             lmax = lv; larg = vid;
         }
@@ -3562,24 +3587,31 @@ __global__ void dist_pca_draft_finalize_kernel(
     if (gargmax == AF_NO_TOKEN) { no_candidate(); return; }   // [AF:NAN_GUARD] [/AF]
 
     if (!is_stoch) {
-        // [AF:AF_MTP_ADAPT_K6] P809 greedy confidence: compute T=1 softmax probability of argmax and entropy
-        // over the shortlist logits (deterministic FP64 sum, zero draft-token change).
+        // [AF:AF_MTP_ADAPT_K6] P809 greedy confidence: combine each rank's exact shortlist partition triple
+        // ({best_id, best_v}, {-1, local_z}, {-2, local_wl}) rescaled to gmax -> exact global T=1 p_max & entropy!
         if (out_stats != nullptr && eff_slot >= 0) {
-            double local_z = 0.0;
-            double local_wl = 0.0;
-            for (int m = tid; m < raw_cnt; m += blockDim.x) {
-                const double diff = out_probs[m] - gmax;
-                const double w    = exp(diff);
-                local_z  += w;
-                local_wl += w * diff;
-            }
-            const double wz  = warp_reduce_sum_f64(local_z);
-            const double wwl = warp_reduce_sum_f64(local_wl);
-            if (lane == 0) { s_dval[warp] = wz; s_bp[warp] = wwl; }
-            __syncthreads();
             if (tid == 0) {
                 double tot_z = 0.0, tot_wl = 0.0;
-                for (int w = 0; w < 8; ++w) { tot_z += s_dval[w]; tot_wl += s_bp[w]; }
+                bool has_triples = (raw_cnt >= 3 && (raw_cnt % 3) == 0 && out_ids[1] == -1 && out_ids[2] == -2);
+                if (has_triples) {
+                    for (int m = 0; m + 2 < raw_cnt; m += 3) {
+                        const double br    = out_probs[m];
+                        const double zr    = out_probs[m + 1];
+                        const double wlr   = out_probs[m + 2];
+                        const double delta = br - gmax;
+                        const double sc    = exp(delta);
+                        tot_z  += zr * sc;
+                        tot_wl += (wlr + zr * delta) * sc;
+                    }
+                } else {
+                    for (int m = 0; m < raw_cnt; ++m) {
+                        if (out_ids[m] < 0) continue;
+                        const double diff = out_probs[m] - gmax;
+                        const double w    = exp(diff);
+                        tot_z  += w;
+                        tot_wl += w * diff;
+                    }
+                }
                 const double pmax = (tot_z > 0.0) ? (1.0 / tot_z) : 1.0;
                 const double ent  = (tot_z > 0.0) ? fmax(0.0, log(tot_z) - (tot_wl / tot_z)) : 0.0;
                 DraftRowStats st{};

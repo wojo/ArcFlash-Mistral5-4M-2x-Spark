@@ -370,11 +370,69 @@ static void test_whitespace_cap() {
     assert(!bit_is_set(bits, tok("\n")));
 }
 
+static void test_tool_call_escape() {
+    constexpr int THINK_OPEN = 4;
+    constexpr int THINK_CLOSE = 3;
+    constexpr int TOOL_CALLS = 5;
+    nc::JsonVocab v;
+    v.init_synthetic({"{", "}", "\"", ":", "a", "1", "foo", "bar", "\n"}, 6, 2);
+    auto tok = [&](const std::string& p) {
+        for (int i = v.num_special; i < v.vocab_size; ++i)
+            if (v.tok_bytes[i] == p) return i;
+        std::abort();
+    };
+    std::vector<uint32_t> bits;
+
+    // 1. At root (no thinking): [TOOL_CALLS] is allowed and cleanly ends JSON constraint so tool call proceeds.
+    nc::JsonConstraint jc1;
+    assert(jc1.init(R"({"type":"object"})", false, THINK_CLOSE, 2, THINK_OPEN, TOOL_CALLS));
+    jc1.fill_allowed_bitset(v, bits);
+    assert(bit_is_set(bits, TOOL_CALLS));
+    assert(bit_is_set(bits, THINK_OPEN));
+    assert(bit_is_set(bits, tok("{")));
+    assert(jc1.advance(v, TOOL_CALLS));
+    assert(!jc1.constraining());
+
+    // 2. After [THINK] ... [/THINK]: [TOOL_CALLS] is still allowed before JSON starts.
+    nc::JsonConstraint jc2;
+    assert(jc2.init(R"({"type":"object"})", false, THINK_CLOSE, 2, THINK_OPEN, TOOL_CALLS));
+    assert(jc2.advance(v, THINK_OPEN));
+    assert(!jc2.constraining());
+    assert(jc2.advance(v, tok("foo")));
+    assert(jc2.advance(v, THINK_CLOSE));
+    assert(jc2.constraining());
+    jc2.fill_allowed_bitset(v, bits);
+    assert(bit_is_set(bits, TOOL_CALLS));
+    assert(bit_is_set(bits, tok("{")));
+    assert(jc2.advance(v, TOOL_CALLS));
+    assert(!jc2.constraining());
+
+    // 3. Leading whitespace after [/THINK] still keeps [TOOL_CALLS] allowed until a non-ws JSON byte arrives.
+    nc::JsonConstraint jc_ws;
+    assert(jc_ws.init(R"({"type":"object"})", false, THINK_CLOSE, 2, THINK_OPEN, TOOL_CALLS));
+    assert(jc_ws.advance(v, THINK_OPEN));
+    assert(jc_ws.advance(v, THINK_CLOSE));
+    assert(jc_ws.advance(v, tok("\n")));
+    jc_ws.fill_allowed_bitset(v, bits);
+    assert(bit_is_set(bits, TOOL_CALLS));
+    assert(jc_ws.advance(v, TOOL_CALLS));
+    assert(!jc_ws.constraining());
+
+    // 4. Once JSON begins with '{', [TOOL_CALLS] is disallowed.
+    nc::JsonConstraint jc3;
+    assert(jc3.init(R"({"type":"object"})", false, THINK_CLOSE, 2, THINK_OPEN, TOOL_CALLS));
+    assert(jc3.advance(v, tok("{")));
+    jc3.fill_allowed_bitset(v, bits);
+    assert(!bit_is_set(bits, TOOL_CALLS));
+    assert(!jc3.advance(v, TOOL_CALLS));
+}
+
 int main() {
     test_json_object_synthetic();
     test_json_schema_synthetic();
     test_think_open_once();
     test_whitespace_cap();
+    test_tool_call_escape();
     test_real_tekken_if_present();
     std::printf("test_json_constraint: ALL PASSED\n");
     return 0;

@@ -48,7 +48,7 @@ DEFAULTS = {
     "AF_SCRATCH_ARENA": 0, "AF_ARENA_QB_SLIM": 0, "AF_ARENA_SEQ_SLIM": 0, "AF_MOE_WAVE_ACCUM": 0, "AF_SCRATCH_CANARY": 0, "AF_MEM_DEBT": 0, "AF_MEM_DEBT_MIB": 0, "AF_SHADOW_ORDER": "bf16,u8,optc",
     "AF_SHADOW_SYMMETRIC": 0, "AF_SHADOW_RECHECK": 0, "AF_FITQ_WS_LAZY": 0, "AF_VISION_COMPACT": 0, "AF_VISION_ARENA_ALIAS": 0, "AF_VISION_STATUS": 1,
     "AF_VISION_RESIDENCY": "resident", "AF_IMG_EMBED_WINDOW": 0,
-    "AF_MOE_EARLY": 0, "AF_TP2_SEQ_TRUNK": 0, "AF_QP_SMQA": 0, "AF_OWNER_FFN": 0, "AF_PREFILL_YIELD": 0, "AF_PF_CURSOR_TP2": 0, "AF_FFN_ROWS_FIX": 1, "AF_WIN3_PIPE": 0,
+    "AF_MOE_EARLY": 0, "AF_TP2_SEQ_TRUNK": 0, "AF_QP_SMQA": 0, "AF_OWNER_FFN": 0, "AF_QP_LOCAL_FFN": 0, "AF_GDP_OWNER_WO": 0, "AF_LAZY_NCCL": 0, "AF_PREFILL_YIELD": 0, "AF_PF_CURSOR_TP2": 0, "AF_FFN_ROWS_FIX": 1, "AF_WIN3_PIPE": 0,
     "AF_KV_SPLIT_SCRATCH": "own", "AF_KV_SPLIT_UNION_TOKENS": 0, "AF_SESSION_DISK": 0, "AF_SESSION_STAGING_MIB": 128,
     "NC_PREFILL_BF16_SHADOW": 2, "NC_FITQ2_PCA_U8_SHADOW": 1, "NC_FITQ2_OPTC_SHADOW": 1, "NC_FITQ2_TP2_VISION_RANK1": 1,
     # not settings of the engine, only of the plan
@@ -62,7 +62,7 @@ ALIASES = {
     "prefix_entries": "AF_PREFIX_ENTRIES", "reserve_gib": "AF_RESERVE_GIB", "floor_gib": "AF_MEMGUARD_GIB", "mtp_steps": "AF_MTP",
     "http_workers": "AF_HTTP_WORKERS", "arena": "AF_SCRATCH_ARENA", "arena_slim": "AF_ARENA_QB_SLIM", "arena_seq_slim": "AF_ARENA_SEQ_SLIM", "moe_wave_accum": "AF_MOE_WAVE_ACCUM", "lazy_ws": "AF_FITQ_WS_LAZY", "img_window": "AF_IMG_EMBED_WINDOW",
     "vision_arena_alias": "AF_VISION_ARENA_ALIAS", "vision_mode": "AF_VISION_RESIDENCY", "moe_early": "AF_MOE_EARLY",
-    "seq_trunk": "AF_TP2_SEQ_TRUNK", "qp_smqa": "AF_QP_SMQA", "owner_ffn": "AF_OWNER_FFN", "sessions_mib": "PLAN_SESSIONS_MIB",
+    "seq_trunk": "AF_TP2_SEQ_TRUNK", "qp_smqa": "AF_QP_SMQA", "owner_ffn": "AF_OWNER_FFN", "qp_local_ffn": "AF_QP_LOCAL_FFN", "gdp_owner_wo": "AF_GDP_OWNER_WO", "lazy_nccl": "AF_LAZY_NCCL", "sessions_mib": "PLAN_SESSIONS_MIB",
 }
 
 
@@ -296,6 +296,8 @@ def weights(T, rank, cfg):
                 fitq("gdp_wqkv_gate", p + ".attention.wq.weight", 30720 // tp, D, f"L{i}.in.attention.wq.signs")
                 a.add("gdp_decay_beta", 160 // (1 if cfg["AF_TP2_SEQ_TRUNK"] else tp) * D * 2)
                 fitq("gdp_wo", p + ".attention.wo.weight", D, o, f"L{i}.in.attention.wo.signs")
+                if cfg["AF_GDP_OWNER_WO"]:
+                    fitq("gdp_owner_wo_peer", p + ".attention.wo.weight", D, o, f"L{i}.in.attention.wo.signs")
                 a.add("gdp_misc", 28160 // tp * 4 * 2 + 40 // tp * 2 * 2 + o * 2)
                 optc["gdp_wo"].append(D * o)
             else:
@@ -963,6 +965,16 @@ def static_errors(cfg):
         e.append("AF_QP_SMQA must be 0 or 1")
     elif c["AF_QP_SMQA"] and c["AF_TP2_SEQ_TRUNK"] != 1:
         e.append("AF_QP_SMQA=1 needs AF_TP2_SEQ_TRUNK=1")
+    if c["AF_GDP_OWNER_WO"] not in (0, 1):
+        e.append("AF_GDP_OWNER_WO must be 0 or 1")
+    elif c["AF_GDP_OWNER_WO"] and (c["AF_TP2_SEQ_TRUNK"] != 1 or c["AF_QP_SMQA"] != 1):
+        e.append("AF_GDP_OWNER_WO=1 needs AF_TP2_SEQ_TRUNK=1 and AF_QP_SMQA=1")
+    if c["AF_QP_LOCAL_FFN"] not in (0, 1):
+        e.append("AF_QP_LOCAL_FFN must be 0 or 1")
+    elif c["AF_QP_LOCAL_FFN"] and (c["AF_OWNER_FFN"] != 1 or c["AF_QP_SMQA"] != 1):
+        e.append("AF_QP_LOCAL_FFN=1 needs AF_OWNER_FFN=1 and AF_QP_SMQA=1")
+    if c["AF_LAZY_NCCL"] not in (0, 1):
+        e.append("AF_LAZY_NCCL must be 0 or 1")
     if c["AF_OWNER_FFN"] not in (0, 1):
         e.append("AF_OWNER_FFN must be 0 or 1")
     elif c["AF_OWNER_FFN"] and c["AF_TP2_SEQ_TRUNK"] != 1:

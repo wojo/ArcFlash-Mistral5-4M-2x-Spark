@@ -658,7 +658,9 @@ struct RdmaMesh::Impl {
                         }
                     }
                     if (wfe_state.can_park(rs_sig_rem[0], rs_sig_rem[1], any_sig)) {
-                        const uint32_t slice_us = wfe_state.compute_slice_us(now_ns, guard_on);
+                        const int64_t park_now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                        const uint32_t slice_us = wfe_state.compute_slice_us(park_now_ns, guard_on);
                         if (slice_us > 0u) {
                             if (afwfe::park_once_64(&pf->seq, seen, slice_us)) {
                                 ++wfe_state.park_calls;

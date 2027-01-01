@@ -4203,7 +4203,7 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
     const int tid     = static_cast<int>(threadIdx.x);
     // [AF:AF_QP_LOCAL_FFN] A local stripe has no channel or send buffer.
     constexpr bool local = std::is_same_v<Rows, QpLocalRows>;
-    static_assert(!local || (DO_A8 && ROUND_PAIR && !DO_READ2));
+    static_assert(!local || (ROUND_PAIR && (DO_A8 ? !DO_READ2 : true)));
     uint64_t s_ag = 0;
     if constexpr (!local) s_ag = rdma_next_seq(ch) + static_cast<uint64_t>(ag_seq_off);
     const int ag_slot   = rdma_slot(s_ag); // [/AF]
@@ -4405,13 +4405,13 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_kernel(
                 // [/AF]
             }
         } else {
-            uint4* out1_v     = reinterpret_cast<uint4*>(out1_bf16 + static_cast<size_t>(global_t) * D);
+            uint4* out1_v     = reinterpret_cast<uint4*>(out1_bf16 + static_cast<size_t>(local ? (owned_base + r_local) : global_t) * D);
             uint4* ag_stage_v = reinterpret_cast<uint4*>(ag_row);
             const uint4* sm1_v = reinterpret_cast<const uint4*>(s_mix1);
             for (int v = tid; v < d_vec; v += 256) {
                 uint4 o1 = sm1_v[v];
-                out1_v[v]     = o1;
-                ag_stage_v[v] = o1;
+                out1_v[v] = o1;
+                if constexpr (!local) ag_stage_v[v] = o1;
             }
         }
     } else if constexpr (!local) { // [AF:AF_QP_LOCAL_FFN] [/AF]
@@ -4467,7 +4467,7 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
     const int tid     = static_cast<int>(threadIdx.x);
     // [AF:AF_QP_LOCAL_FFN] A local stripe has no channel or send buffer.
     constexpr bool local = std::is_same_v<Rows, QpLocalRows>;
-    static_assert(!local || (DO_A8 && ROUND_PAIR && !DO_READ2));
+    static_assert(!local || (ROUND_PAIR && (DO_A8 ? !DO_READ2 : true)));
     uint64_t s_ag = 0;
     if constexpr (!local) s_ag = rdma_next_seq(ch) + static_cast<uint64_t>(ag_seq_off);
     const int ag_slot   = rdma_slot(s_ag); // [/AF]
@@ -4692,7 +4692,7 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
                 // [/AF]
             }
         } else {
-            uint4* out1_v     = reinterpret_cast<uint4*>(out1_bf16 + static_cast<size_t>(global_t) * D);
+            uint4* out1_v     = reinterpret_cast<uint4*>(out1_bf16 + static_cast<size_t>(local ? (owned_base + r_local) : global_t) * D);
             uint4* ag_stage_v = reinterpret_cast<uint4*>(ag_row);
             #pragma unroll
             for (int it = 0; it < 3; ++it) {
@@ -4705,7 +4705,7 @@ __global__ void __launch_bounds__(256) rdma_wide_local_post_ag_vec4_kernel(
                     for (int j = 0; j < 8; ++j) x1[j] = x1[j] * inv_rms1 * w1[j];
                     uint4 o1 = rdma_pack_bf16_u4(x1);
                     __stcs(out1_v + v, o1);
-                    ag_stage_v[v] = o1;
+                    if constexpr (!local) ag_stage_v[v] = o1;
                     if constexpr (DO_READ2) {
                         float x2[8], w2[8];
                         rdma_unpack_u4_bf16(r_mix2[it], x2);
@@ -6774,6 +6774,252 @@ void launch_rdma_gdp_owner_wo_a8_rs(
         ch, out_aq_owned, out_asc_owned, out_asum_owned, n_owned_padded);
     rdma_pipe_wait_tx_and_finish_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, 0);
 }
+
+// [AF:AF_GDP_OWNER_WO] TP=2 chunked RDMA_OP_RS for GDP owner-wo (K_loc=1280, 10 WHT-128 blocks, 1328 B/row).
+// Inspired by PlusTen-AI/Mistral-5-Flash-TP2 v1.0.34 P4861 gdp_owo (Apache 2.0), keeping separate halves for 0-ULP parity.
+static constexpr size_t GDP_OWNER_WO_TP2_PACK_BYTES = 1328ULL; // 1280B int8 + 40B scales + 4B sum + 4B pad (83 x 16B)
+
+__global__ void __launch_bounds__(320) rdma_gdp_owner_wo_a8_pack_tp2_kernel(
+    RdmaDevChannel ch,
+    const __nv_bfloat16* __restrict__ X,         // [T, 1280]
+    const __nv_bfloat16* __restrict__ gate,      // [T, gate_stride]
+    int gate_stride,
+    const __nv_bfloat16* __restrict__ o_norm,    // [1280]
+    const uint32_t* __restrict__ sign_in_local,  // [40]
+    uint32_t* __restrict__ out_aq_self,          // [N_owned, 320]
+    float* __restrict__ out_asc_self,            // [N_owned, 10]
+    float* __restrict__ out_asum_self,           // [N_owned]
+    int T, float eps,
+    int n_full_macros, int q_tail,
+    int own_begin, int chunk_rows)
+{
+    const uint64_t s = rdma_next_seq(ch);
+    const int tx_bank = static_cast<int>(s & 1ULL);
+    const uint32_t q_bytes = static_cast<uint32_t>(static_cast<size_t>(chunk_rows) * GDP_OWNER_WO_TP2_PACK_BYTES);
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5; // 0..9 (10 WHT-128 blocks = 1280 K-cols)
+    const int lane    = tid & 31;
+    const int base    = (warp_id << 7) + (lane << 2);
+    const int self_r  = ch.rank;
+    const int peer_r  = 1 - self_r;
+
+    uint2 wr = *reinterpret_cast<const uint2*>(o_norm + base);
+    float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wr.x));
+    float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wr.y));
+    const uint32_t sw = (sign_in_local != nullptr) ? sign_in_local[(warp_id << 2) + (lane >> 3)] : 0u;
+    const bool has_sign = (sign_in_local != nullptr);
+    const int sign_bit0 = (lane & 7) << 2;
+
+    __shared__ float s_wsum[10];
+    __shared__ uint8_t* s_tx_peer;
+    if (tid == 0) s_tx_peer = ch.rs_tx[tx_bank][peer_r];
+    __syncthreads();
+
+    for (int ci = static_cast<int>(blockIdx.x); ci < chunk_rows; ci += static_cast<int>(gridDim.x)) {
+        const int oi = own_begin + ci;
+        #pragma unroll
+        for (int dst_r = 0; dst_r < 2; ++dst_r) {
+            const int gt = rdma_owned_to_global_row(oi, dst_r, 2, n_full_macros, q_tail);
+            const bool to_self = (dst_r == self_r);
+            uint8_t* dst_row = to_self ? nullptr : (s_tx_peer + static_cast<size_t>(ci) * GDP_OWNER_WO_TP2_PACK_BYTES);
+            if (gt < T) {
+                const __nv_bfloat16* xm = X    + static_cast<int64_t>(gt) * 1280;
+                const __nv_bfloat16* gm = gate + static_cast<int64_t>(gt) * gate_stride;
+                uint2 xr = *reinterpret_cast<const uint2*>(xm + base);
+                uint2 gr = *reinterpret_cast<const uint2*>(gm + base);
+                float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xr.x));
+                float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xr.y));
+                float2 g01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gr.x));
+                float2 g23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gr.y));
+
+                float z0 = x01.x * (g01.x / (1.0f + expf(-g01.x)));
+                float z1 = x01.y * (g01.y / (1.0f + expf(-g01.y)));
+                float z2 = x23.x * (g23.x / (1.0f + expf(-g23.x)));
+                float z3 = x23.y * (g23.y / (1.0f + expf(-g23.y)));
+
+                float ss = z0 * z0 + z1 * z1 + z2 * z2 + z3 * z3;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    ss += __shfl_xor_sync(0xffffffffu, ss, off);
+                }
+                float inv_rms = rsqrtf(ss * (1.0f / 64.0f) + eps);
+
+                float v0 = __bfloat162float(__float2bfloat16(z0 * inv_rms * w01.x));
+                float v1 = __bfloat162float(__float2bfloat16(z1 * inv_rms * w01.y));
+                float v2 = __bfloat162float(__float2bfloat16(z2 * inv_rms * w23.x));
+                float v3 = __bfloat162float(__float2bfloat16(z3 * inv_rms * w23.y));
+
+                if (has_sign) apply_signs4_rdma(v0, v1, v2, v3, sw, sign_bit0);
+                wht128_warp_rdma(v0, v1, v2, v3);
+                float sc = 0.0f;
+                int32_t bsum = 0;
+                uint32_t packed = quant_block128_a8_warp_rdma(v0, v1, v2, v3, sc, bsum);
+
+                if (to_self) {
+                    out_aq_self[static_cast<size_t>(oi) * 320ULL + (warp_id << 5) + lane] = packed;
+                    if (lane == 0) {
+                        out_asc_self[static_cast<size_t>(oi) * 10ULL + warp_id] = sc;
+                        s_wsum[warp_id] = sc * static_cast<float>(bsum);
+                    }
+                    __syncthreads();
+                    if (tid == 0) {
+                        float tot = 0.0f;
+                        #pragma unroll
+                        for (int b = 0; b < 10; ++b) tot += s_wsum[b];
+                        out_asum_self[oi] = tot;
+                    }
+                    __syncthreads();
+                } else {
+                    reinterpret_cast<uint32_t*>(dst_row)[(warp_id << 5) + lane] = packed;
+                    if (lane == 0) {
+                        reinterpret_cast<float*>(dst_row + 1280)[warp_id] = sc;
+                        s_wsum[warp_id] = sc * static_cast<float>(bsum);
+                    }
+                    __syncthreads();
+                    if (tid == 0) {
+                        float tot = 0.0f;
+                        #pragma unroll
+                        for (int b = 0; b < 10; ++b) tot += s_wsum[b];
+                        *reinterpret_cast<float*>(dst_row + 1320) = tot;
+                        *reinterpret_cast<uint32_t*>(dst_row + 1324) = 0u;
+                    }
+                    __syncthreads();
+                }
+            } else {
+                if (to_self) {
+                    out_aq_self[static_cast<size_t>(oi) * 320ULL + tid] = 0u;
+                    if (tid < 10) out_asc_self[static_cast<size_t>(oi) * 10ULL + tid] = 0.0f;
+                    if (tid == 0) out_asum_self[oi] = 0.0f;
+                } else {
+                    uint4* dv = reinterpret_cast<uint4*>(dst_row);
+                    if (tid < 83) dv[tid] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        }
+    }
+
+    rdma_post_grid(ch, s, q_bytes, RDMA_OP_RS | RDMA_FLAG_SIGNAL_TX);
+}
+
+__global__ void __launch_bounds__(128) rdma_gdp_owner_wo_a8_unpack_tp2_kernel(
+    RdmaDevChannel ch,
+    uint32_t* __restrict__ out_aq_peer,          // [N_owned, 320]
+    float* __restrict__ out_asc_peer,            // [N_owned, 10]
+    float* __restrict__ out_asum_peer,           // [N_owned]
+    int own_begin, int chunk_rows)
+{
+    const uint64_t s = rdma_next_seq(ch);
+    const int slot   = rdma_slot(s);
+    const int peer_r = 1 - ch.rank;
+    const int tid    = static_cast<int>(threadIdx.x);
+
+    __shared__ const uint8_t* s_src_peer;
+    if (tid == 0) s_src_peer = ch.src[slot][peer_r];
+    __syncthreads();
+
+    for (int ci = static_cast<int>(blockIdx.x); ci < chunk_rows; ci += static_cast<int>(gridDim.x)) {
+        const int oi = own_begin + ci;
+        const uint8_t* src_row = s_src_peer + static_cast<size_t>(ci) * GDP_OWNER_WO_TP2_PACK_BYTES;
+        if (tid < 80) {
+            uint4 val = rdma_ld_cv16(src_row + static_cast<size_t>(tid) * 16ULL);
+            reinterpret_cast<uint4*>(out_aq_peer + static_cast<size_t>(oi) * 320ULL)[tid] = val;
+        } else if (tid < 90) {
+            const int b = tid - 80;
+            const uint32_t* p = reinterpret_cast<const uint32_t*>(src_row + 1280ULL) + b;
+            out_asc_peer[static_cast<size_t>(oi) * 10ULL + b] = __uint_as_float(rdma_ld_cv32b(p));
+        } else if (tid == 90) {
+            const uint32_t* p = reinterpret_cast<const uint32_t*>(src_row + 1320ULL);
+            out_asum_peer[oi] = __uint_as_float(rdma_ld_cv32b(p));
+        }
+    }
+}
+
+void launch_rdma_gdp_owner_wo_a8_rs_tp2(
+    const RdmaDevChannel& ch,
+    const __nv_bfloat16* gdp_attn_out,
+    const __nv_bfloat16* gdp_gate,
+    int gate_stride,
+    const __nv_bfloat16* o_norm,
+    const uint32_t* sign_in_local,
+    uint32_t* out_aq0,
+    float* out_asc0,
+    float* out_asum0,
+    uint32_t* out_aq1,
+    float* out_asc1,
+    float* out_asum1,
+    int T, float eps,
+    cudaStream_t stream)
+{
+    if (T <= 0) return;
+    RdmaUse use(ch, "gdp_owner_wo_a8_rs_tp2", stream); // [AF:RDMA_ORDER] [/AF]
+    const SeqPart sp(T, SEQ_TRUNK_WORLD);
+    const int n_owned = sp.n_owned;
+    if (n_owned <= 0) return;
+    if (ch.world != 2 || ch.cap < GDP_OWNER_WO_TP2_PACK_BYTES) {
+        std::fprintf(stderr, "[rdma] Fatal: gdp_owner_wo_a8_rs_tp2 invalid (world=%d T=%d cap=%u)\n",
+                     ch.world, T, ch.cap);
+        std::abort();
+    }
+    int max_chunk_rows = static_cast<int>(static_cast<size_t>(ch.cap) / GDP_OWNER_WO_TP2_PACK_BYTES);
+    if (max_chunk_rows > 1024) max_chunk_rows = 1024; // 1024 * 1328B = 1.297 MiB <= 2 MiB RDMA_SLOT_CAP
+    uint32_t* out_aq_self   = (ch.rank == 0) ? out_aq0   : out_aq1;
+    float*    out_asc_self  = (ch.rank == 0) ? out_asc0  : out_asc1;
+    float*    out_asum_self = (ch.rank == 0) ? out_asum0 : out_asum1;
+    uint32_t* out_aq_peer   = (ch.rank == 0) ? out_aq1   : out_aq0;
+    float*    out_asc_peer  = (ch.rank == 0) ? out_asc1  : out_asc0;
+    float*    out_asum_peer = (ch.rank == 0) ? out_asum1 : out_asum0;
+
+    for (int own_begin = 0; own_begin < n_owned; own_begin += max_chunk_rows) {
+        const int chunk_rows = std::min(max_chunk_rows, n_owned - own_begin);
+        const uint32_t q_bytes = static_cast<uint32_t>(static_cast<size_t>(chunk_rows) * GDP_OWNER_WO_TP2_PACK_BYTES);
+        const int dual = (ch.num_rails >= 2 && q_bytes >= ch.dual_rail_bytes) ? 1 : 0;
+        const int grid = std::min(128, chunk_rows);
+        rdma_gdp_owner_wo_a8_pack_tp2_kernel<<<grid, 320, 0, stream>>>(
+            ch, gdp_attn_out, gdp_gate, gate_stride, o_norm, sign_in_local,
+            out_aq_self, out_asc_self, out_asum_self,
+            T, eps, sp.n_full, sp.q_tail, own_begin, chunk_rows);
+        rdma_pipe_wait_all_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, dual);
+        rdma_gdp_owner_wo_a8_unpack_tp2_kernel<<<grid, 128, 0, stream>>>(
+            ch, out_aq_peer, out_asc_peer, out_asum_peer, own_begin, chunk_rows);
+        rdma_pipe_wait_tx_and_finish_1warp_kernel<<<1, 32, 0, stream>>>(ch, 0u, 0);
+    }
+}
+
+void launch_qp_local_next_smqa_stripe(
+    int rank, __nv_bfloat16* wide, const __nv_bfloat16* p0, const __nv_bfloat16* p1,
+    const __nv_bfloat16* write, const __nv_bfloat16* retention, float forget,
+    const __nv_bfloat16* read1, const __nv_bfloat16* norm1, __nv_bfloat16* out1_owned,
+    const __nv_bfloat16* read2, const __nv_bfloat16* norm2, __nv_bfloat16* out2_owned,
+    int rows, int D, int streams, float eps, cudaStream_t stream, bool owned_wide)
+{
+    const SeqPart part(rows, SEQ_TRUNK_WORLD);
+    const int owned = part.n_valid(rank);
+    if (!owned) return;
+    const QpLocalRows local{rank};
+    const bool do_r2 = (read2 != nullptr && norm2 != nullptr && out2_owned != nullptr);
+    auto dispatch = [&](auto r2_tag, auto own_tag) {
+        constexpr bool R2 = decltype(r2_tag)::value;
+        constexpr bool OW = decltype(own_tag)::value;
+        if (use_rdma_wide_vec4(D)) {
+            rdma_wide_local_post_ag_vec4_kernel<R2, false, true, OW><<<owned, 256, 0, stream>>>(
+                local, wide, p0, p1, write, retention, forget, read1, norm1, out1_owned, nullptr, nullptr, nullptr, nullptr,
+                read2, norm2, out2_owned, 0, 0, part.q_tail, rows, D, streams, eps, 0u);
+        } else {
+            rdma_wide_local_post_ag_kernel<R2, false, true, OW><<<owned, 256, 0, stream>>>(
+                local, wide, p0, p1, write, retention, forget, read1, norm1, out1_owned, nullptr, nullptr, nullptr, nullptr,
+                read2, norm2, out2_owned, 0, 0, part.q_tail, rows, D, streams, eps, 0u);
+        }
+    };
+    if (do_r2) {
+        if (owned_wide) dispatch(std::true_type{}, std::true_type{});
+        else            dispatch(std::true_type{}, std::false_type{});
+    } else {
+        if (owned_wide) dispatch(std::false_type{}, std::true_type{});
+        else            dispatch(std::false_type{}, std::false_type{});
+    }
+}
+// [/AF]
 
 // [AF:AF_QP_LOCAL_FFN] One grid per stripe, including a possible short, uneven final macro.
 // The inputs are in logical WO rank order, so retain ROUND_PAIR even on rank 1.

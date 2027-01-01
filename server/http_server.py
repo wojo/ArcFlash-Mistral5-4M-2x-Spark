@@ -1309,12 +1309,14 @@ def make_handler(
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
                     req["stop_ids"].append(forced.start_id)
-                if rf_schema is not None:
+                call_tok = tokenizer.special_id("[TOOL_CALLS]")
+                if rf_schema is not None and not forced:
                     req["json_schema"] = rf_schema
+                    if tools and body.get("tool_choice") != "none" and call_tok >= 0:
+                        req["json_tool_call_id"] = call_tok
                 # tool_choice "none": the tools stay in the prompt, since Tekken puts them right after the system
                 # prompt and dropping them would re-prefill the whole history, and a call ends the reply. The engine
                 # stops on the token inside the reasoning too, so such a reply keeps only its reasoning
-                call_tok = tokenizer.special_id("[TOOL_CALLS]")
                 no_call = call_tok if body.get("tool_choice") == "none" else None
                 one_call = body.get("parallel_tool_calls") is False
                 if no_call is not None:
@@ -1864,9 +1866,11 @@ def make_handler(
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
                     req["stop_ids"].append(forced.start_id)
-                if rf_schema is not None:
-                    req["json_schema"] = rf_schema
                 call_tok = tokenizer.special_id("[TOOL_CALLS]")
+                if rf_schema is not None and not forced:
+                    req["json_schema"] = rf_schema
+                    if tools and oai.get("tool_choice") != "none" and call_tok >= 0:
+                        req["json_tool_call_id"] = call_tok
                 no_call = call_tok if oai.get("tool_choice") == "none" else None
                 one_call = oai.get("parallel_tool_calls") is False
                 if no_call is not None:

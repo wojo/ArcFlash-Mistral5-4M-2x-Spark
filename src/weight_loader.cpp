@@ -2149,6 +2149,19 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
                         cleanup_staging(); return false;
                     }
                 }
+                // [AF:AF_GDP_OWNER_WO] TP=2 peer half of gdp.wo [5632, 1280] FQ5 (+176 MiB/rank across 40 GDP blocks).
+                // Inspired by PlusTen-AI/Mistral-5-Flash-TP2 v1.0.34 P4861 gdp_owo (Apache 2.0), keeping separate halves for 0-ULP parity.
+                if (tp == 2 && D == 5632 && af(AF_GDP_OWNER_WO)) {
+                    const int other_gdp_o = (1 - rank) * gdp_o_loc;
+                    std::vector<LinearPiece> peer_wo_pieces = {
+                        {mpfx + ".attention.wo.weight", "", 0, D, other_gdp_o, gdp_o_loc},
+                    };
+                    if (!load_fitq2_pieces(arc, w, peer_wo_pieces, ls + ".in.attention.wo.signs",
+                                           D, gdp_o_loc, blk.gdp.peer_wo, stream)) {
+                        cleanup_staging(); return false;
+                    }
+                }
+                // [/AF]
             } else {
                 if (!load_linear_pieces(arc, w, wo_pieces, D, gdp_o_loc, rt.gdp_quant,
                                         blk.gdp.wo, staging_bf16, staging_qscale, stream)) {

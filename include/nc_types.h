@@ -154,6 +154,7 @@ struct GdpLayerWeights {
     LinearWeight w_decay_beta_full; // Round 20 Bet 1 (FITQ2 TP=4): full rank-grouped [160, 5632] BF16 for owner decay_beta
     LinearWeight wo;            // [3072, 1536]
     LinearWeight wo_full;       // Round 23 Bet 2 (FITQ2 TP=4, 12 pre-QP_SMQA blocks): full [5632, 2560] FQ5 for owner wo
+    LinearWeight peer_wo;       // [AF:AF_GDP_OWNER_WO] TP2 peer half of wo [5632, 1280] FQ5 (+176 MiB/rank across 40 GDP blocks) [/AF]
     __nv_bfloat16* conv_weight = nullptr; // Stacked [q_conv(3072), k_conv(9216), v_conv(4608)] x 4 -> [16896, 4]
     __nv_bfloat16* A_log       = nullptr; // [24]
     __nv_bfloat16* dt_bias     = nullptr; // [24]

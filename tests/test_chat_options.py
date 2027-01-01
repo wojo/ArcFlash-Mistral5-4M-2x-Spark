@@ -350,6 +350,29 @@ class ChatOptionsTest(unittest.TestCase):
         req = self.engine.stream_tokens.call_args.args[0]
         self.assertEqual(json.loads(req["json_schema"]), schema["schema"])
         self.assertEqual(self.tokenizer.encode_chat.call_args.kwargs.get("response_format"), rf)
+        self.assertNotIn("json_tool_call_id", req)
+
+        # response_format + tools + tool_choice="auto": allows either [TOOL_CALLS] or JSON schema.
+        status, _, _ = self.post(['{"answer":42}', EOS], tools=TOOLS, tool_choice="auto", response_format=rf)
+        self.assertEqual(status, 200)
+        req = self.engine.stream_tokens.call_args.args[0]
+        self.assertEqual(json.loads(req["json_schema"]), schema["schema"])
+        self.assertEqual(req["json_tool_call_id"], START)
+
+        # response_format + tools + tool_choice="none": JSON only, no tool call escape.
+        status, _, _ = self.post(['{"answer":42}', EOS], tools=TOOLS, tool_choice="none", response_format=rf)
+        self.assertEqual(status, 200)
+        req = self.engine.stream_tokens.call_args.args[0]
+        self.assertEqual(json.loads(req["json_schema"]), schema["schema"])
+        self.assertNotIn("json_tool_call_id", req)
+
+        # response_format + tools + tool_choice="required": forced call runs without conflicting json_schema.
+        status, _, _ = self.post([START, *b"lookup", ARGS, "{}", EOS], tools=TOOLS, tool_choice="required", response_format=rf)
+        self.assertEqual(status, 200)
+        req = self.engine.stream_tokens.call_args.args[0]
+        self.assertIn("tool_header_ids", req)
+        self.assertNotIn("json_schema", req)
+        self.assertNotIn("json_tool_call_id", req)
 
     def test_tokenizer_normalizes_and_forwards_response_format(self):
         import types

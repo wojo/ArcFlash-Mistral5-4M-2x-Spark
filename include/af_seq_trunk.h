@@ -60,6 +60,7 @@ struct SeqTrunkBufs {
     bool           owner_ffn        = false;
     bool           qp_local_ffn     = false;
     bool           seq_slim         = false;     // AF_ARENA_SEQ_SLIM: owned wide_streams, A8 normed_a, own_a_ in routed_out, block 0 in out_final
+    bool           gdp_owner_wo     = false;     // AF_GDP_OWNER_WO: TP2 peer gdp.wo on owned rows, compact 1328 B/row A8 exchange
 };
 
 // proj (AF_RDMA_PRIO=2, nullptr = off): the projections of the next mixer leave main. Those of a GDP mixer run on proj, which needs no FITQ2
@@ -71,6 +72,12 @@ struct SeqTrunkStreams { cudaStream_t main = nullptr, moe = nullptr, rdma = null
 void launch_qp_local_ffn(const SeqStripes& sp, int rank, const DecoderBlockWeights& blk, int D, int S, float forget, float eps,
                          __nv_bfloat16* wide, const __nv_bfloat16* partials, uint32_t* aq, float* asc, float* asum,
                          cudaEvent_t* ready, cudaStream_t stream, bool owned_wide = false);
+
+// AF_GDP_OWNER_WO schedules local wide update + dual owned RMSNorm (own_a_ and optional own_b_) for is_none -> QP_SMQA.
+void launch_qp_local_next_smqa(const SeqStripes& sp, int rank, const DecoderBlockWeights& blk, const DecoderBlockWeights& nb,
+                               int D, int S, float forget, float eps, __nv_bfloat16* wide, const __nv_bfloat16* partials,
+                               __nv_bfloat16* own_a, __nv_bfloat16* own_b, cudaEvent_t* ready, cudaStream_t stream,
+                               bool owned_wide = false);
 
 class SeqTrunk {
 public:

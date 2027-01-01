@@ -119,6 +119,7 @@ AfMemSetup af_mem_setup(const RuntimeConfig& rt, const ModelConfig& cfg) {
     s.seq_trunk     = af_opt("AF_TP2_SEQ_TRUNK", 0) != 0;
     s.qp_smqa       = af(AF_QP_SMQA) != 0;
     s.owner_ffn     = af(AF_OWNER_FFN) != 0;
+    s.gdp_owner_wo  = af(AF_GDP_OWNER_WO) != 0;
     s.prefill_yield = af_opt("AF_PREFILL_YIELD", 0) != 0;
     s.pf_cursor     = af_opt("AF_PF_CURSOR_TP2", 0) != 0;
     s.ws_lazy       = af(AF_FITQ_WS_LAZY) != 0;
@@ -259,6 +260,13 @@ uint64_t af_mem_tensor_bytes(const AfMemSetup& s, const std::string& name, uint6
     if (s.owner_ffn && has(name, ".shared_experts.w") && has(name, ".weight.streams")) {
         const uint64_t half = static_cast<uint64_t>(s.cfg.local_moe_shared_hidden(TP)), d = static_cast<uint64_t>(s.cfg.dim);
         return bytes + (has(name, ".w1.") ? half : d) * 4 + (half + d) / 8;
+    }
+    // [AF:AF_GDP_OWNER_WO] Both halves of GDP wo (2560 * D codes). Charge peer slice + row scales + sign vectors (+172.8 MiB/rank).
+    if (s.gdp_owner_wo && has(name, ".attention.wo.weight.streams")) {
+        const uint64_t g = static_cast<uint64_t>(s.cfg.gdp_n_v_heads) * static_cast<uint64_t>(s.cfg.gdp_v_head_dim), d = static_cast<uint64_t>(s.cfg.dim);
+        if (bytes == g * d * 5 / 8 || bytes == g * d * 6 / 8) {
+            return bytes + d * 4 + (g / TP + d) / 8;
+        }
     }
     // [/AF]
     if (has(name, ".down.s_row") || has(name, ".indexer.") || shared_kv()) return bytes;

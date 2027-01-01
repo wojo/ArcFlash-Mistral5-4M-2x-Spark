@@ -321,6 +321,11 @@ AF_KNOB(AF_LAZY_NCCL, BOOT, SAME_BITS, 0, 0, 0, 1, "TP>1: initialize direct Conn
 AF_KNOB(AF_ROCE_WFE, BOOT, SAME_BITS, 0, 0, 0, 1, "Linux AArch64 + HWCAP2_WFXT: watchdog-safe 64-bit LDXR + bounded WFET idle parking in the ConnectX-7 RDMA proxy thread after draining all completions")
 AF_KNOB(AF_ROCE_WFE_US, BOOT, SAME_BITS, 30, 30, 10, 200, "with AF_ROCE_WFE=1: maximum WFET slice in microseconds (clamped to next CQ/guard monotonic deadline; 20-50 us recommended)")
 AF_SKNOB(AF_ABLIT_SIDECAR, BOOT, "", "TP2, numerics DECODE_NUM: optional folder with model-ablit-r1.safetensors (80 rank-1 corrections W' = W - c*q*z^T on blocks 18-49; zero extra RDMA; empty = off)")
+// --- v1.3 prefill speedups inspired by PlusTen-AI/Mistral-5-Flash-TP2 v1.0.34 (Apache 2.0, 0-ULP SAME_BITS) ---
+AF_KNOB(AF_DSA_TIGHT, RUNTIME, SAME_BITS, 0, 0, 0, 1, "prefill DSA indexer past 12288: stride pilot, 3584 candidate target, and one-launch exact rowfix (P2126-inspired, SAME_BITS)")
+AF_KNOB(AF_GDP_OWNER_WO, BOOT, SAME_BITS, 0, 0, 0, 1, "TP=2 FITQ2 seq trunk: load peer gdp.wo (+176 MiB/rank) and exchange 1328 B/row A8 instead of 11264 B BF16 mixer_out (P4861-inspired, SAME_BITS)")
+AF_RULE("AF_GDP_OWNER_WO!=0 AF_TP2_SEQ_TRUNK=0", "AF_GDP_OWNER_WO=1 needs AF_TP2_SEQ_TRUNK=1")
+AF_RULE("AF_GDP_OWNER_WO!=0 AF_QP_SMQA=0", "AF_GDP_OWNER_WO=1 needs AF_QP_SMQA=1")
 
 #undef AF_KNOB
 #undef AF_SKNOB

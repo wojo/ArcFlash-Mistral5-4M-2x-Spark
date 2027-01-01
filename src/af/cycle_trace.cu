@@ -57,9 +57,11 @@ void routes(Frame* dst, int block, bool split, const int32_t* ids, int rows, cud
     if (rows > 0 && rows <= ROWS) snapshot<<<1, 128, 0, stream>>>(dst, block, split, ids, rows);
 }
 void wave_start(Frame* frame, int depth, int width, cudaStream_t stream) {
+    if (depth < 0 || depth >= DEPTH) return;
     start<<<1, 1, 0, stream>>>(frame, depth, width);
 }
 void wave_end(Frame* frame, int depth, int width, const DraftLaneDesc* desc, const DraftRowStats* stats, cudaStream_t stream) {
+    if (depth < 0 || depth >= DEPTH) return;
     done<<<1, 32, 0, stream>>>(frame->wave + depth, width, desc, stats);
 }
 

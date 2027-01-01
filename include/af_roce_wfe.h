@@ -116,10 +116,9 @@ struct ParkState {
             const int64_t g_rem = next_guard_ns - now_ns;
             if (g_rem < nearest_ns) nearest_ns = g_rem;
         }
-        if (nearest_ns <= 0) return 0u;
-        const uint64_t rem_us = static_cast<uint64_t>((nearest_ns + 999LL) / 1000LL);
-        const uint32_t capped = static_cast<uint32_t>(std::min<uint64_t>(rem_us, max_slice_us));
-        return std::max<uint32_t>(1u, capped);
+        if (nearest_ns < 1000LL) return 0u;
+        const uint64_t rem_us = static_cast<uint64_t>(nearest_ns / 1000LL);
+        return static_cast<uint32_t>(std::min<uint64_t>(rem_us, max_slice_us));
     }
 };
 

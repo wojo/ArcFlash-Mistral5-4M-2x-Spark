@@ -218,17 +218,24 @@ void NemoChonkEngine::af_catchup_commit(const afcu::Command& cmd) {
     // ranges for 3/4, 5..8, 9..16 and 17..32. Preserve those boundaries,
     // including the change of BF16 index projection reduction at row 9.
     const int cap = afcu::bucket(rows);
-    auto& exec = mtp_cache_only_graphs_[(1ULL << 63) | cap];
+    const uint64_t key = (1ULL << 63) | static_cast<uint64_t>(cap);
+    auto& exec = mtp_cache_only_graphs_[key];
     if (!exec) {
+        graph_cache_make_room(1);
+        auto& slot_exec = mtp_cache_only_graphs_[key];
         auto* batch = scratch_.d_smqa_lane_batch + Scratchpad::SMQA_CATCHUP_SLOT;
         cudaGraph_t graph = nullptr;
         NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
         afcu::launch_post(d, cap, dim, scratch_.d_tokens, scratch_.mtp_prev_h, batch, main_stream_);
         emit_mtp_cache_only_dev_kernels_flash_tp(cap, batch);
         NC_CUDA_CHECK(cudaStreamEndCapture(main_stream_, &graph));
-        NC_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        NC_CUDA_CHECK(cudaGraphInstantiate(&slot_exec, graph, nullptr, nullptr, 0));
         NC_CUDA_CHECK(cudaGraphDestroy(graph));
+        graph_lru_.touch(GK_MTP_CACHE, key);
+        af_launch_graph(slot_exec);
+        return;
     }
+    graph_lru_.touch(GK_MTP_CACHE, key);
     af_launch_graph(exec);
 }
 

@@ -377,6 +377,32 @@ void launch_rdma_gdp_owner_wo_a8_rs(
     int T, float eps,
     cudaStream_t stream);
 
+// [AF:AF_GDP_OWNER_WO] TP=2 chunked RDMA_OP_RS exchange for GDP owner-wo (K_loc=1280, 1328 B/row A8 instead of 11264 B BF16).
+//   Outputs rank 0's and rank 1's 1280-dim WHT-128 A8 inputs separately so both WO halves keep exact TP=2 quantization domains.
+//   Inspired by PlusTen-AI/Mistral-5-Flash-TP2 v1.0.34 P4861 gdp_owo (Apache 2.0), adapted to 0-ULP SAME_BITS paired partials.
+void launch_rdma_gdp_owner_wo_a8_rs_tp2(
+    const RdmaDevChannel& ch,
+    const __nv_bfloat16* gdp_attn_out,      // [T, 1280]
+    const __nv_bfloat16* gdp_gate,          // [T, gate_stride]
+    int gate_stride,
+    const __nv_bfloat16* o_norm,            // [1280]
+    const uint32_t* sign_in_local,          // [1280/32 = 40]
+    uint32_t* out_aq0,                      // [N_owned, 320] (rank 0 half)
+    float* out_asc0,                        // [N_owned, 10]
+    float* out_asum0,                       // [N_owned]
+    uint32_t* out_aq1,                      // [N_owned, 320] (rank 1 half)
+    float* out_asc1,                        // [N_owned, 10]
+    float* out_asum1,                       // [N_owned]
+    int T, float eps,
+    cudaStream_t stream);
+
+void launch_qp_local_next_smqa_stripe(
+    int rank, __nv_bfloat16* wide, const __nv_bfloat16* p0, const __nv_bfloat16* p1,
+    const __nv_bfloat16* write, const __nv_bfloat16* retention, float forget,
+    const __nv_bfloat16* read1, const __nv_bfloat16* norm1, __nv_bfloat16* out1_owned,
+    const __nv_bfloat16* read2, const __nv_bfloat16* norm2, __nv_bfloat16* out2_owned,
+    int rows, int D, int streams, float eps, cudaStream_t stream, bool owned_wide = false);
+
 // Round 20 Bet 2: Owner-FFN Local WideResidual + Pure A8 Row AG (ZERO shared_out RS!)
 void launch_rdma_wide_local_ag_a8(
     const RdmaDevChannel& ch,

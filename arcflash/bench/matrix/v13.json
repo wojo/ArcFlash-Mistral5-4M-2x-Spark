@@ -3,13 +3,15 @@
  "about": "v1.3 hardware gates (all default-OFF until GB10 ABBA proves them): lazy NCCL RAM reclaim, confidence-adaptive K=6 + P809 greedy confidence, first-round K=1 TTFT cap, joint copy+MTP, and 64-bit RoCE WFE idle parking",
  "profile": "max",
  "blocks": 2,
- "suites": ["decode c1x3 c4x2 c8x1", "exact 2049", "agree 1 8", "sampled 4x4"],
+ "suites": ["decode c1x3 c4x2 c8x1", "exact 2049 16385", "score 65536", "agree 1 8", "sampled 4x4"],
  "arms": {
   "lazy_nccl": {"env": {"AF_LAZY_NCCL": "1"}, "touches": ["decode/*", "exact/*"]},
   "mtp_k6": {"env": {"AF_MTP_ADAPT_K6": "1"}, "touches": ["decode/*", "agree/*", "sampled/*"]},
   "mtp_first1": {"env": {"AF_MTP_FIRST1": "1"}, "touches": ["decode/*", "agree/*"]},
   "copy_joint": {"env": {"AF_COPY_JOINT_MTP": "1"}, "touches": ["decode/*", "agree/*", "sampled/*"]},
   "roce_wfe": {"env": {"AF_ROCE_WFE": "1", "AF_ROCE_WFE_US": "30"}, "touches": ["decode/*", "exact/*"]},
-  "all_v13": {"env": {"AF_LAZY_NCCL": "1", "AF_MTP_ADAPT_K6": "1", "AF_MTP_FIRST1": "1", "AF_COPY_JOINT_MTP": "1", "AF_ROCE_WFE": "1", "AF_ROCE_WFE_US": "30"}, "touches": ["decode/*", "agree/*", "sampled/*"]}
+  "dsa_tight": {"env": {"AF_DSA_TIGHT": "1"}, "touches": ["exact/*", "score/*"]},
+  "gdp_owner_wo": {"env": {"AF_GDP_OWNER_WO": "1"}, "touches": ["exact/*", "score/*"]},
+  "all_v13": {"env": {"AF_LAZY_NCCL": "1", "AF_MTP_ADAPT_K6": "1", "AF_MTP_FIRST1": "1", "AF_COPY_JOINT_MTP": "1", "AF_ROCE_WFE": "1", "AF_ROCE_WFE_US": "30", "AF_DSA_TIGHT": "1", "AF_GDP_OWNER_WO": "1"}, "touches": ["decode/*", "exact/*", "score/*", "agree/*", "sampled/*"]}
  }
 }

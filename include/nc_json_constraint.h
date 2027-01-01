@@ -785,6 +785,8 @@ private:
     bool done_ = false;
     int think_close_id_ = -1;
     int think_open_id_ = -1; // >= 0 only on token 0 when the reply may still open [THINK]
+    int tool_call_id_ = -1;  // >= 0 when response_format + tools (tool_choice="auto"): [TOOL_CALLS] allowed before JSON begins
+    bool at_root_ = true;    // true until the first JSON byte is emitted
     int eos_id_ = 2;
 
     static constexpr int MAX_STATES = 96;
@@ -1348,7 +1350,7 @@ private:
 
 public:
     bool init(std::string_view schema_json, bool in_think, int think_close_id, int eos_id = 2,
-              int think_open_id = -1) {
+              int think_open_id = -1, int tool_call_id = -1) {
         JVal doc;
         if (!JParser::parse(schema_json, doc)) return false;
         JsonSchemaCompiler comp;
@@ -1376,6 +1378,8 @@ public:
                           think_open_id != think_close_id)
                              ? think_open_id
                              : -1;
+        tool_call_id_ = tool_call_id;
+        at_root_ = true;
         eos_id_ = eos_id;
         return true;
     }
@@ -1404,6 +1408,10 @@ public:
         bool any_set = false;
         if (think_open_id_ >= 0 && think_open_id_ < vocab.vocab_size) {
             set_bit(think_open_id_);
+            any_set = true;
+        }
+        if (at_root_ && tool_call_id_ >= 0 && tool_call_id_ < vocab.vocab_size) {
+            set_bit(tool_call_id_);
             any_set = true;
         }
         if (can_eos(states_)) {
@@ -1461,13 +1469,26 @@ public:
             in_think_ = true;
             return true;
         }
+        if (at_root_ && tool_call_id_ >= 0 && tok == tool_call_id_) {
+            done_ = true;
+            return true;
+        }
         if (tok == eos_id_) {
             done_ = true;
             return true;
         }
         if (tok < 0 || tok >= vocab.vocab_size || vocab.tok_has_special[tok]) return false;
-        auto next = feed_bytes(states_, vocab.tok_bytes[tok]);
+        const std::string& bytes = vocab.tok_bytes[tok];
+        auto next = feed_bytes(states_, bytes);
         if (next.empty()) return false;
+        if (at_root_) {
+            for (unsigned char c : bytes) {
+                if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+                    at_root_ = false;
+                    break;
+                }
+            }
+        }
         states_ = std::move(next);
         return true;
     }
