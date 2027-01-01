@@ -78,6 +78,8 @@
   "no-lazy-nccl": {"env": {"AF_LAZY_NCCL": 0}, "touches": ["*", "memory"], "suites": ["prefill 32768x1", "decode c1x1"]},
   "no-copy-joint": {"env": {"AF_COPY_JOINT_MTP": 0}, "touches": ["decode/*"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
   "no-mtp-k6": {"env": {"AF_MTP_ADAPT_K6": 0}, "touches": ["decode/*"], "suites": ["decode c1x2 c4x2 c8x2", "prefill 32768x1"]},
+  "no-mtp-k6-c6": {"env": {"AF_MTP_K6_C6_X10": 0}, "touches": ["decode/*"], "suites": ["decode c1x2 c4x2"]},
+  "no-mtp-k6-greedy": {"env": {"AF_MTP_K6_GREEDY": 1}, "touches": ["decode/*"], "suites": ["decode c1x2"]},
   "no-mtp-first1": {"env": {"AF_MTP_FIRST1": 0}, "touches": ["decode/*", "burst/*"], "suites": ["decode c1x2 c4x2", "burst"]},
   "no-pf-overlap-k": {"env": {"AF_PF_OVERLAP_K": 0}, "touches": ["mixed/*", "burst/*"], "suites": ["mixed 65536x2", "burst"]}
  }
