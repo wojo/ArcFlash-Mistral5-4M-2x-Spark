@@ -14109,7 +14109,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         // [AF:AF_PF_CURSOR_TP2]
         if (use_pf_cur_v2 && af_pf_tp2) {
-            eff_q   = af_pf_quantum_ms(static_cast<int>(af(AF_PF_QUANTUM_FRAC)), af_dec_ema_ms);
+            const int64_t ovk = af(AF_PF_OVERLAP_K);
+            const double ema_eff = (af_dec_ema_ms > 0.0)
+                                   ? ((ovk == 1) ? std::min(af_dec_ema_ms, 38.0) : af_dec_ema_ms)
+                                   : ((ovk > 0) ? 28.0 : 50.0);
+            eff_q   = af_pf_quantum_ms(static_cast<int>(af(AF_PF_QUANTUM_FRAC)), ema_eff);
             eff_cap = 1.2 * eff_q;
         }
         // [/AF]
@@ -14211,6 +14215,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         if (cnt_decoding == 0) {
             adm_credit_ms = 0.0;
             pf_deficit_ms = 0.0;
+            if (af(AF_PF_OVERLAP_K) > 0) af_dec_ema_ms = 0.0;
         }
         const bool can_run_adm = (cnt_decoding == 0) || (adm_credit_ms >= 0.0);
         bool ran_adm_quantum = false;
@@ -16091,6 +16096,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 k_max_c = std::min(env_cond_fixed_k, depth_in[0].kv_headroom);
             }
             if (af(AF_MTP_FIRST1) != 0 && sess0.stats.mtp_cycles == 0) k_max_c = std::min(k_max_c, 1);
+            if (af(AF_PF_OVERLAP_K) > 0 && (pf_cursor.active || ran_adm_quantum)) {
+                k_max_c = std::min(k_max_c, static_cast<int>(af(AF_PF_OVERLAP_K)));
+            }
             k_max_c = std::min(k_max_c, af_k_res[0]); // [AF:AF_KV_RESERVE_FIX]
             const bool long_ctx_c = (pos_before[0] + 2 > dsa_topk) || (mtp_base_pos[0] + 1 > dsa_topk);
             if (!long_ctx_c) {
@@ -16311,8 +16319,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     m_sids[b]            = s;
                     m_pos[b]             = pos_before[b];
                     m_itoks[b]           = verify_window[b][0];
-                    mcfg.k_max[b]        = (af(AF_MTP_FIRST1) != 0 && sess.stats.mtp_cycles == 0 && !used_copy_draft[b])
+                    int km_b             = (af(AF_MTP_FIRST1) != 0 && sess.stats.mtp_cycles == 0 && !used_copy_draft[b])
                                            ? std::min(1, k_max_m[b]) : k_max_m[b];
+                    if (af(AF_PF_OVERLAP_K) > 0 && (pf_cursor.active || ran_adm_quantum) && !used_copy_draft[b]) {
+                        km_b = std::min(km_b, static_cast<int>(af(AF_PF_OVERLAP_K)));
+                    }
+                    mcfg.k_max[b]        = km_b;
                     const int k_min_raw  = (env_multi_fixed_k >= 1 && env_multi_fixed_k <= 3)
                                            ? std::min(env_multi_fixed_k, k_max_m[b]) : 1;
                     mcfg.k_min[b]        = std::min(k_min_raw, mcfg.k_max[b]);
